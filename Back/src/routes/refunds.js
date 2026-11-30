@@ -4,7 +4,7 @@ import Order from '../models/Order.js';
 import RefundEntry, { REFUND_TYPES } from '../models/RefundEntry.js';
 import RefundOption, { REFUND_OPTION_TYPES } from '../models/RefundOption.js';
 import { requireAuth, requirePageAccess, requireFeatureAccess } from '../middleware/auth.js';
-import { autoAssignRefundedOrders, fillRefundAmounts } from '../lib/refundAutoAssign.js';
+import { startAutoAssign, getAutoAssignStatus, fillRefundAmounts } from '../lib/refundAutoAssign.js';
 
 export const REFUND_ADD_FEATURE_ID = 'refunds.addFromFulfillment';
 
@@ -231,18 +231,14 @@ router.post('/', requireAuth, requireFeatureAccess(REFUND_ADD_FEATURE_ID), async
     }
 });
 
-// Run the refunded-orders auto-assign now (the same job also runs on a schedule).
-router.post('/auto-assign', requireAuth, requirePageAccess('Refunds'), async (req, res) => {
-    try {
-        const result = await autoAssignRefundedOrders();
-        if (result.skipped) {
-            return res.status(409).json({ error: 'Auto-assign is already running, try again shortly' });
-        }
-        res.json(result);
-    } catch (error) {
-        console.error('Error auto-assigning refunded orders:', error);
-        res.status(500).json({ error: 'Failed to auto-assign refunded orders' });
-    }
+// Start the refunded-orders auto-assign (the same job also runs on a schedule). It can take
+// minutes, longer than proxies wait, so reply right away; the page polls the status route.
+router.post('/auto-assign', requireAuth, requirePageAccess('Refunds'), (req, res) => {
+    res.status(202).json(startAutoAssign());
+});
+
+router.get('/auto-assign/status', requireAuth, requirePageAccess('Refunds'), (req, res) => {
+    res.json(getAutoAssignStatus());
 });
 
 // Distinct marketplace / category / reason values among a list's orders, to fill the filter dropdowns.

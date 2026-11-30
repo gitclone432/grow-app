@@ -49,7 +49,8 @@ export async function refreshRefundOrdersFromEbay({ since }) {
         ]
     })
         .select('_id orderId seller')
-        .sort({ dateSold: -1 })
+        // Never-checked orders first, then the longest unchecked, so every order gets a turn.
+        .sort({ refundSyncCheckedAt: 1, dateSold: -1 })
         .limit(EBAY_REFRESH_LIMIT)
         .lean();
     if (!orders.length) return stats;
@@ -68,11 +69,19 @@ export async function refreshRefundOrdersFromEbay({ since }) {
         return tokenBySeller.get(key);
     };
 
+    // Failed orders are marked too, so they can't keep taking up the per-run limit.
+    const markChecked = (order) => Order.updateOne(
+        { _id: order._id },
+        { $set: { refundSyncCheckedAt: new Date() } },
+        { timestamps: false }
+    ).catch((error) => console.error(`[Refunds sync] could not mark ${order.orderId} as checked:`, error.message));
+
     const refreshOne = async (order) => {
         try {
             const token = await getToken(order.seller);
             if (!token) {
                 stats.failed += 1;
+                await markChecked(order);
                 return;
             }
             const { data: ebayOrder } = await axios.get(
@@ -95,12 +104,14 @@ export async function refreshRefundOrdersFromEbay({ since }) {
             }
             if (ebayOrder.lastModifiedDate) set.lastModifiedDate = ebayOrder.lastModifiedDate;
 
-            if (Object.keys(set).length) await Order.updateOne({ _id: order._id }, { $set: set });
+            set.refundSyncCheckedAt = new Date();
+            await Order.updateOne({ _id: order._id }, { $set: set });
             stats.refreshed += 1;
         } catch (error) {
             stats.failed += 1;
             const msg = error.response?.data?.errors?.[0]?.message || error.message;
             console.error(`[Refunds sync] eBay refresh failed for ${order.orderId}:`, msg);
+            await markChecked(order);
         }
     };
 
@@ -203,7 +214,24 @@ export const REFUND_AUTO_ASSIGN_SINCE = new Date('2026-11-01T00:00:00.000Z');
 // Case Category (ConversationMeta.category) → refund list type.
 const CATEGORY_TO_TYPE = { Return: 'return', INR: 'inr' };
 
+// State of the current and last finished run, shared by the button and the scheduled job.
+// Held in memory: it assumes a single API process and resets on restart.
 let running = false;
+let currentStartedAt = null;
+let lastRun = null;
+
+export function getAutoAssignStatus() {
+    return { running, startedAt: currentStartedAt, lastRun };
+}
+
+/** Starts a run without waiting for it (joins the active run, if any) and returns the status. */
+export function startAutoAssign() {
+    if (!running) {
+        autoAssignRefundedOrders()
+            .catch((error) => console.error('Error auto-assigning refunded orders:', error));
+    }
+    return getAutoAssignStatus();
+}
 
 /**
  * Adds refunded orders to the Refunds page (Return / INR) automatically.
@@ -214,90 +242,102 @@ let running = false;
  *   2. otherwise the order's Case Category ("Return" or "INR").
  * Orders with no match, orders already on either list, and lists a user removed the order from are skipped.
  */
-export async function autoAssignRefundedOrders({ since = REFUND_AUTO_ASSIGN_SINCE, refreshFromEbay = true } = {}) {
+export async function autoAssignRefundedOrders(options) {
     if (running) return { skipped: true };
     running = true;
+    const startedAt = new Date().toISOString();
+    currentStartedAt = startedAt;
     try {
-        // 1. Pull the latest refunds / payment / cancel status from eBay so nothing is stale.
-        const ebay = refreshFromEbay
-            ? await refreshRefundOrdersFromEbay({ since })
-            : { refreshed: 0, failed: 0 };
-
-        const orders = await Order.find({
-            'refunds.0': { $exists: true },
-            cancelState: { $nin: FINAL_CANCELLED_STATES },
-            $or: [
-                { dateSold: { $gte: since } },
-                { dateSold: null, creationDate: { $gte: since } }
-            ]
-        }).select('_id orderId legacyOrderId seller refundAutoDismissed').lean();
-
-        const result = {
-            checked: orders.length, created: 0, return: 0, inr: 0, unmatched: 0, alreadyListed: 0, amountsFilled: 0,
-            ebayRefreshed: ebay.refreshed, ebayFailed: ebay.failed
-        };
-        if (!orders.length) {
-            result.amountsFilled = await fillRefundAmounts();
-            return result;
-        }
-
-        const ebayIds = [...new Set(orders.flatMap((o) => [o.orderId, o.legacyOrderId]).filter(Boolean))];
-        const [returns, inrCases, metas, existing] = await Promise.all([
-            Return.find({ $or: [{ orderId: { $in: ebayIds } }, { legacyOrderId: { $in: ebayIds } }] })
-                .select('orderId legacyOrderId').lean(),
-            Case.find({ orderId: { $in: ebayIds }, caseType: 'INR' }).select('orderId').lean(),
-            ConversationMeta.find({ orderId: { $in: ebayIds }, category: { $in: Object.keys(CATEGORY_TO_TYPE) } })
-                .select('orderId category categoryAssignedAt updatedAt').lean(),
-            RefundEntry.find({ order: { $in: orders.map((o) => o._id) } }).select('order').lean()
-        ]);
-
-        const returnIds = new Set(returns.flatMap((r) => [r.orderId, r.legacyOrderId]).filter(Boolean));
-        const inrIds = new Set(inrCases.map((c) => c.orderId));
-        const listedOrders = new Set(existing.map((e) => String(e.order)));
-
-        // Latest Case Category per order (an order can have one conversation per item).
-        const categoryByOrder = new Map();
-        for (const meta of metas) {
-            const at = new Date(meta.categoryAssignedAt || meta.updatedAt || 0).getTime();
-            const prev = categoryByOrder.get(meta.orderId);
-            if (!prev || at > prev.at) categoryByOrder.set(meta.orderId, { type: CATEGORY_TO_TYPE[meta.category], at });
-        }
-
-        for (const order of orders) {
-            if (listedOrders.has(String(order._id))) {
-                result.alreadyListed += 1;
-                continue;
-            }
-            const ids = [order.orderId, order.legacyOrderId].filter(Boolean);
-            let type = null;
-            if (ids.some((id) => returnIds.has(id))) type = 'return';
-            else if (ids.some((id) => inrIds.has(id))) type = 'inr';
-            else type = ids.map((id) => categoryByOrder.get(id)?.type).find(Boolean) || null;
-
-            if (!type || (order.refundAutoDismissed || []).includes(type)) {
-                result.unmatched += 1;
-                continue;
-            }
-
-            try {
-                await RefundEntry.create({
-                    type,
-                    order: order._id,
-                    orderId: order.orderId || '',
-                    seller: order.seller,
-                    source: 'auto'
-                });
-                result.created += 1;
-                result[type] += 1;
-            } catch (error) {
-                // Added by someone else in the meantime; the unique index keeps one copy.
-                if (error.code !== 11000) throw error;
-            }
-        }
-        // Sync Refund Amt + Status on every list entry (new and existing, auto or manual).
-        result.amountsFilled = await fillRefundAmounts();
+        const result = await runAutoAssign(options);
+        lastRun = { startedAt, finishedAt: new Date().toISOString(), result, error: null };
         return result;
+    } catch (error) {
+        lastRun = { startedAt, finishedAt: new Date().toISOString(), result: null, error: error.message || 'Sync failed' };
+        throw error;
     } finally {
         running = false;
+        currentStartedAt = null;
     }
+}
+
+async function runAutoAssign({ since = REFUND_AUTO_ASSIGN_SINCE, refreshFromEbay = true } = {}) {
+    // 1. Pull the latest refunds / payment / cancel status from eBay so nothing is stale.
+    const ebay = refreshFromEbay
+        ? await refreshRefundOrdersFromEbay({ since })
+        : { refreshed: 0, failed: 0 };
+
+    const orders = await Order.find({
+        'refunds.0': { $exists: true },
+        cancelState: { $nin: FINAL_CANCELLED_STATES },
+        $or: [
+            { dateSold: { $gte: since } },
+            { dateSold: null, creationDate: { $gte: since } }
+        ]
+    }).select('_id orderId legacyOrderId seller refundAutoDismissed').lean();
+
+    const result = {
+        checked: orders.length, created: 0, return: 0, inr: 0, unmatched: 0, alreadyListed: 0, amountsFilled: 0,
+        ebayRefreshed: ebay.refreshed, ebayFailed: ebay.failed
+    };
+    if (!orders.length) {
+        result.amountsFilled = await fillRefundAmounts();
+        return result;
+    }
+
+    const ebayIds = [...new Set(orders.flatMap((o) => [o.orderId, o.legacyOrderId]).filter(Boolean))];
+    const [returns, inrCases, metas, existing] = await Promise.all([
+        Return.find({ $or: [{ orderId: { $in: ebayIds } }, { legacyOrderId: { $in: ebayIds } }] })
+            .select('orderId legacyOrderId').lean(),
+        Case.find({ orderId: { $in: ebayIds }, caseType: 'INR' }).select('orderId').lean(),
+        ConversationMeta.find({ orderId: { $in: ebayIds }, category: { $in: Object.keys(CATEGORY_TO_TYPE) } })
+            .select('orderId category categoryAssignedAt updatedAt').lean(),
+        RefundEntry.find({ order: { $in: orders.map((o) => o._id) } }).select('order').lean()
+    ]);
+
+    const returnIds = new Set(returns.flatMap((r) => [r.orderId, r.legacyOrderId]).filter(Boolean));
+    const inrIds = new Set(inrCases.map((c) => c.orderId));
+    const listedOrders = new Set(existing.map((e) => String(e.order)));
+
+    // Latest Case Category per order (an order can have one conversation per item).
+    const categoryByOrder = new Map();
+    for (const meta of metas) {
+        const at = new Date(meta.categoryAssignedAt || meta.updatedAt || 0).getTime();
+        const prev = categoryByOrder.get(meta.orderId);
+        if (!prev || at > prev.at) categoryByOrder.set(meta.orderId, { type: CATEGORY_TO_TYPE[meta.category], at });
+    }
+
+    for (const order of orders) {
+        if (listedOrders.has(String(order._id))) {
+            result.alreadyListed += 1;
+            continue;
+        }
+        const ids = [order.orderId, order.legacyOrderId].filter(Boolean);
+        let type = null;
+        if (ids.some((id) => returnIds.has(id))) type = 'return';
+        else if (ids.some((id) => inrIds.has(id))) type = 'inr';
+        else type = ids.map((id) => categoryByOrder.get(id)?.type).find(Boolean) || null;
+
+        if (!type || (order.refundAutoDismissed || []).includes(type)) {
+            result.unmatched += 1;
+            continue;
+        }
+
+        try {
+            await RefundEntry.create({
+                type,
+                order: order._id,
+                orderId: order.orderId || '',
+                seller: order.seller,
+                source: 'auto'
+            });
+            result.created += 1;
+            result[type] += 1;
+        } catch (error) {
+            // Added by someone else in the meantime; the unique index keeps one copy.
+            if (error.code !== 11000) throw error;
+        }
+    }
+    // Sync Refund Amt + Status on every list entry (new and existing, auto or manual).
+    result.amountsFilled = await fillRefundAmounts();
+    return result;
 }
