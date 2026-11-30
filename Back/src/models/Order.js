@@ -66,6 +66,8 @@ const OrderSchema = new mongoose.Schema(
     refunds: Array, // Array of refund objects from paymentSummary.refunds (for display only)
     // Refund list types ('return' / 'inr') a user removed this order from, so auto-assign won't re-add it.
     refundAutoDismissed: { type: [String], default: undefined },
+    // When the Refunds sync last tried to re-fetch this order from eBay.
+    refundSyncCheckedAt: { type: Date },
     // Earnings: PAID from components (AU: totalDueSellerUSD − adFee);
     // FULLY_REFUNDED → $-0.40;
     // PARTIALLY_REFUNDED → preRefundEarnings − netRefund + adFeeCredit

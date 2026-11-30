@@ -679,6 +679,10 @@ function RefundTable({ type, sellers, statusOptions, onManageStatus, notify, rem
   );
 }
 
+const SYNC_POLL_MS = 3000;
+const SYNC_MAX_POLL_ERRORS = 5;
+const SYNC_MAX_WAIT_MS = 60 * 60 * 1000;
+
 export default function RefundsPage() {
   const isSuperAdmin = useMemo(() => {
     try {
@@ -776,10 +780,46 @@ export default function RefundsPage() {
   const [tableReloadKey, setTableReloadKey] = useState(0);
   const [autoAssigning, setAutoAssigning] = useState(false);
 
+  // Stops status polling once the user leaves the page.
+  const pageActiveRef = useRef(true);
+  useEffect(() => {
+    pageActiveRef.current = true;
+    return () => { pageActiveRef.current = false; };
+  }, []);
+
+  // The sync runs in the background on the server; poll until the run we started finishes.
+  // Resolves with its result, or null if the user left the page.
+  const waitForSync = async (startedAt) => {
+    const deadline = Date.now() + SYNC_MAX_WAIT_MS;
+    let pollErrors = 0;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, SYNC_POLL_MS));
+      if (!pageActiveRef.current) return null;
+      let status;
+      try {
+        ({ data: status } = await api.get('/refunds/auto-assign/status'));
+        pollErrors = 0;
+      } catch (err) {
+        pollErrors += 1;
+        if (pollErrors >= SYNC_MAX_POLL_ERRORS) throw err;
+        continue;
+      }
+      if (status.running && status.startedAt === startedAt) continue;
+      if (status.lastRun?.startedAt === startedAt) {
+        if (status.lastRun.error) throw new Error(`Sync failed: ${status.lastRun.error}`);
+        return status.lastRun.result;
+      }
+      throw new Error('Lost track of the sync (the server may have restarted). Please try again.');
+    }
+    throw new Error('The sync is still running. Reload the page in a few minutes.');
+  };
+
   const runAutoAssign = async () => {
     setAutoAssigning(true);
     try {
-      const { data } = await api.post('/refunds/auto-assign');
+      const { data: started } = await api.post('/refunds/auto-assign');
+      const data = await waitForSync(started.startedAt);
+      if (!data) return;
       notify(
         'success',
         `Refreshed ${data.ebayRefreshed || 0} order(s) from eBay${data.ebayFailed ? ` (${data.ebayFailed} failed)` : ''}. `
@@ -787,7 +827,9 @@ export default function RefundsPage() {
       );
       if (data.created > 0 || data.amountsFilled > 0) setTableReloadKey((k) => k + 1);
     } catch (err) {
-      notify('error', err?.response?.data?.error || 'Failed to sync refunded orders');
+      // Request errors without a server message get the generic text; our own errors keep theirs.
+      const ownMessage = err?.isAxiosError ? null : err?.message;
+      notify('error', err?.response?.data?.error || ownMessage || 'Failed to sync refunded orders');
     } finally {
       setAutoAssigning(false);
     }
