@@ -897,6 +897,7 @@ export default function CancellationSearchPage({
       'Request Date': (r) => formatDate(r.cancelRequestDate, r.purchaseMarketplaceId),
       'Seller Response Due': (r) => formatDate(r.sellerResponseDueDate, r.purchaseMarketplaceId),
       Remark: 'remark',
+      'Reason(Issue)': (r) => r.issueReason || '',
     });
   }
 
