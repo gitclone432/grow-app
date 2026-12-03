@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -413,8 +413,15 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
   // Track which fields have been modified (dirty fields) for batch saving on remark update
   const [dirtyFields, setDirtyFields] = useState(new Set());
 
+  // Set while saving Reason (Issue) on its own, so unsaved edits in other fields survive the order refresh
+  const keepEditsRef = useRef(false);
+
   useEffect(() => {
     if (!order) return;
+    if (keepEditsRef.current) {
+      keepEditsRef.current = false;
+      return;
+    }
     setValues({
       amazonAccount: order.amazonAccount || '',
       arrivingDate: formatDateInputValue(order.arrivingDate),
@@ -592,7 +599,31 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
     }
   };
 
-  const sendAutoMessageForRemark = async (remarkValue) => {
+  // Reason (Issue) saves as soon as it is picked; it does not wait for a Remark update
+  const saveIssueReason = async (nextValue) => {
+    if (!editable) return;
+    if (!orderMongoId) {
+      setSaveError('Order id missing. Cannot save.');
+      return;
+    }
+
+    setSavingField('issueReason');
+    setSaveError('');
+    setSavedField('');
+    try {
+      const payload = { issueReason: nextValue || null };
+      const { data } = await api.patch(`/ebay/orders/${orderMongoId}/manual-fields`, payload);
+      keepEditsRef.current = true;
+      onOrderUpdate(data?.order || { ...order, ...payload });
+      setSavedField('issueReason');
+    } catch (err) {
+      setSaveError(err.response?.data?.error || err.message || 'Failed to update Reason (Issue)');
+    } finally {
+      setSavingField('');
+    }
+  };
+
+  const sendAutoMessageForRemark = async(remarkValue) => {
     const template = findRemarkTemplateText(remarkTemplates, remarkValue);
     if (!template) return false;
 
@@ -742,6 +773,23 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
             <MenuItem value="">- Select -</MenuItem>
             {remarkOptions.map((option) => (
               <MenuItem key={option._id || option.name} value={option.name}>
+                {option.name}
+              </MenuItem>
+            ))}
+          </TextField>
+          <TextField
+            select
+            label="Reason (Issue)"
+            value={order?.issueReason || ''}
+            onChange={(event) => saveIssueReason(event.target.value)}
+            size="small"
+            fullWidth
+            disabled={!editable || savingField !== ''}
+            sx={{ ...fieldSx, gridColumn: '1 / -1' }}
+          >
+            <MenuItem value="">- Select -</MenuItem>
+            {withCurrentIssueReason(issueReasonOptions, order?.issueReason).map((option) => (
+              <MenuItem key={option._id} value={option.name}>
                 {option.name}
               </MenuItem>
             ))}
