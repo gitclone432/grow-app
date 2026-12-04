@@ -24,6 +24,7 @@ import {
   FormControlLabel,
   InputLabel,
   Select,
+  Menu,
   MenuItem,
   Popover,
   Dialog,
@@ -612,6 +613,31 @@ export default function AwaitingShipmentPage() {
   const [selectedOrderIds, setSelectedOrderIds] = useState([]);
   const [bulkTrackingUploading, setBulkTrackingUploading] = useState(false);
   const [trackingUploadErrors, setTrackingUploadErrors] = useState({}); // { [orderId]: message }
+
+  // Add-to-Refunds menu (same feature permission as All Orders)
+  const [refundMenu, setRefundMenu] = useState({ anchorEl: null, order: null });
+  const [canAddRefund, setCanAddRefund] = useState(false);
+
+  useEffect(() => {
+    api.get('/feature-permissions/refunds.addFromFulfillment/check')
+      .then(({ data }) => setCanAddRefund(Boolean(data?.allowed)))
+      .catch(() => setCanAddRefund(false));
+  }, []);
+
+  const handleAddToRefund = async (type) => {
+    const order = refundMenu.order;
+    setRefundMenu({ anchorEl: null, order: null });
+    if (!order) return;
+    const label = type === 'inr' ? 'INR' : 'Return';
+    try {
+      const { data } = await api.post('/refunds', { orderId: order._id, type });
+      showSnack(data.created ? 'success' : 'info', data.created
+        ? `Order ${order.orderId} added to Refunds (${label})`
+        : `Order ${order.orderId} is already in Refunds (${label})`);
+    } catch (err) {
+      showSnack('error', err?.response?.data?.error || 'Failed to add order to Refunds');
+    }
+  };
 
   const formatCurrency = (value) => {
     if (value === null || value === undefined || value === '') return '-';
@@ -2057,6 +2083,11 @@ export default function AwaitingShipmentPage() {
                         </TableCell>
                       );
                     })}
+                    {canAddRefund && (
+                      <TableCell sx={{ ...tableHeaderCellSx, position: 'sticky', top: 0, zIndex: 100, textAlign: 'center' }}>
+                        Refund
+                      </TableCell>
+                    )}
                   </TableRow>
                 </TableHead>
                 <TableBody>
@@ -2089,6 +2120,19 @@ export default function AwaitingShipmentPage() {
                           {renderCell(order, col.id)}
                         </TableCell>
                       ))}
+                      {canAddRefund && (
+                        <TableCell sx={{ textAlign: 'center' }}>
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            endIcon={<ExpandMoreIcon />}
+                            onClick={(e) => setRefundMenu({ anchorEl: e.currentTarget, order })}
+                            sx={{ fontSize: '0.7rem', py: 0.25, whiteSpace: 'nowrap' }}
+                          >
+                            Refund
+                          </Button>
+                        </TableCell>
+                      )}
                     </TableRow>
                   ))}
                 </TableBody>
@@ -2120,6 +2164,15 @@ export default function AwaitingShipmentPage() {
             </SectionCard>
           </>
         )}
+
+        <Menu
+          anchorEl={refundMenu.anchorEl}
+          open={Boolean(refundMenu.anchorEl)}
+          onClose={() => setRefundMenu({ anchorEl: null, order: null })}
+        >
+          <MenuItem onClick={() => handleAddToRefund('return')}>Return</MenuItem>
+          <MenuItem onClick={() => handleAddToRefund('inr')}>INR</MenuItem>
+        </Menu>
 
         <Snackbar open={snack.open} anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}>
           <Alert severity={snack.severity} sx={{ width: '100%' }}>
