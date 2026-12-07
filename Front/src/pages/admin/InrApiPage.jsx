@@ -63,6 +63,7 @@ import {
 import { sortSellersByName } from '../../lib/sellersSort.js';
 import {
   findRemarkTemplateText,
+  resolveItemTitle,
   loadRemarkTemplates,
   remarkOptionsFromTemplates,
 } from '../../constants/remarkTemplates';
@@ -1249,17 +1250,16 @@ function rowItemId(row) {
     || '';
 }
 
-function replaceRemarkTemplateVariables(template, row) {
+function replaceRemarkTemplateVariables(template, row, itemTitle) {
   const buyerFullName = row?.buyerName || row?.shippingFullName || row?.buyerUsername || 'Customer';
   const buyerFirstName = String(buyerFullName).trim().split(/\s+/)[0] || 'Customer';
   const orderId = rowOrderId(row);
-  const itemTitle = row?.itemTitle || row?.productName || row?.rawData?.itemTitle || row?.rawData?.lineItems?.[0]?.title || 'item';
 
   return String(template || '')
     .replace(/\{\{buyer_first_name\}\}/g, buyerFirstName)
     .replace(/\{\{buyer_name\}\}/g, buyerFullName)
     .replace(/\{\{order_id\}\}/g, orderId || '')
-    .replace(/\{\{item_title\}\}/g, itemTitle || 'item');
+    .replace(/\{\{item_title\}\}|\{title\}/gi, itemTitle || 'item');
 }
 
 function rowItemPictureUrl(row) {
@@ -2455,7 +2455,7 @@ export default function InrApiPage({
     }
   }
 
-  const handleRemarkUpdate = (caseId, remarkValue) => {
+  const handleRemarkUpdate = async (caseId, remarkValue) => {
     const row = findRowByEntityId(caseId);
     if (!row) {
       handleNotify('error', 'Row not found');
@@ -2468,8 +2468,9 @@ export default function InrApiPage({
       return;
     }
 
+    const itemTitle = await resolveItemTitle(templateText, row, rowItemId(row));
     setPendingRemarkUpdate({ caseId, remarkValue, row });
-    setEditableRemarkMessage(replaceRemarkTemplateVariables(templateText, row));
+    setEditableRemarkMessage(replaceRemarkTemplateVariables(templateText, row, itemTitle));
     setRemarkAttachments([]);
   };
 

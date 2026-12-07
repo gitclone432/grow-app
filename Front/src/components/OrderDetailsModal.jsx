@@ -145,7 +145,7 @@ const replaceTemplateVariables = (template, order) => {
     .replace(/\{\{buyer_first_name\}\}/g, buyerFirstName)
     .replace(/\{\{buyer_name\}\}/gi, buyerFirstName)
     .replace(/\{BUYER_NAME\}/g, buyerFirstName)
-    .replace(/\{\{item_title\}\}/g, itemTitle)
+    .replace(/\{\{item_title\}\}|\{title\}/gi, itemTitle)
     .replace(/\{\{tracking_number\}\}/g, trackingNumber)
     .replace(/\{\{shipping_carrier\}\}/g, shippingCarrier);
 

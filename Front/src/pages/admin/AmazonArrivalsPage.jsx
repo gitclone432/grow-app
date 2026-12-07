@@ -500,6 +500,7 @@ export default function AmazonArrivalsPage() {
     return addShippedDeliveryDate(template
       .replace(/\{\{buyer_first_name\}\}/g, buyerFirstName)
       .replace(/\{\{buyer_name\}\}/g, buyerFullName)
+      .replace(/\{\{item_title\}\}|\{title\}/gi, order?.lineItems?.[0]?.title || order?.productName || 'item')
       .replace(/\{\{order_id\}\}/g, order?.orderId || ''), remarkValue, order);
   };
 
