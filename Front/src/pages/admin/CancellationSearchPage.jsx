@@ -58,7 +58,7 @@ import { sellerDisplayName, sortSellersByName } from '../../lib/sellersSort.js';
 import RemarkTemplateManagerModal from '../../components/RemarkTemplateManagerModal';
 import RemarkUpdatedInfo, { remarkAuditFrom, issueReasonAuditFrom } from '../../components/RemarkUpdatedInfo';
 import {
-  findRemarkTemplateText,
+  findRemarkTemplateText, resolveItemTitle, 
   loadRemarkTemplates,
   remarkOptionsFromTemplates,
   saveRemarkTemplates
@@ -1273,19 +1273,18 @@ export default function CancellationSearchPage({
     }
   }
 
-  const replaceTemplateVariables = (template, row) => {
+  const replaceTemplateVariables = (template, row, itemTitle) => {
     if (!template || !row) return template;
     const buyerFirstName = (row.buyerLoginName || 'Buyer').split(' ')[0];
-    const itemTitle = row.itemTitle || row.productName || 'item';
-    
+
     return template
       .replace(/\{\{buyer_first_name\}\}/g, buyerFirstName)
       .replace(/\{\{buyer_name\}\}/gi, buyerFirstName)
       .replace(/\{BUYER_NAME\}/g, buyerFirstName)
-      .replace(/\{\{item_title\}\}/g, itemTitle);
+      .replace(/\{\{item_title\}\}|\{title\}/gi, itemTitle);
   };
 
-  const handleRemarkUpdate = (cancelId, remarkValue) => {
+  const handleRemarkUpdate = async (cancelId, remarkValue) => {
     if (remarkValue === '__manage_templates__') {
       setManageRemarkTemplatesOpen(true);
       return;
@@ -1300,7 +1299,8 @@ export default function CancellationSearchPage({
     if (hasTemplate) {
       // Get the template text and pre-fill the editable message
       const templateText = findRemarkTemplateText(remarkTemplates, remarkValue);
-      const replacedText = replaceTemplateVariables(templateText, cancellation);
+      const itemTitle = await resolveItemTitle(templateText, cancellation);
+      const replacedText = replaceTemplateVariables(templateText, cancellation, itemTitle);
       setPendingRemarkUpdate({ cancelId, remarkValue, cancellation });
       setEditableRemarkMessage(replacedText);
       setRemarkAttachments([]);

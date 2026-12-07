@@ -57,7 +57,7 @@ import { downloadCSV, prepareCSVData } from '../../utils/csvExport';
 import { fetchAllPages } from '../../lib/fetchAllPages';
 import ColumnSelector from '../../components/ColumnSelector';
 import ChatModal from '../../components/ChatModal';
-import { findRemarkTemplateText, loadRemarkTemplates, remarkOptionsFromTemplates } from '../../constants/remarkTemplates';
+import { findRemarkTemplateText, resolveItemTitle, loadRemarkTemplates, remarkOptionsFromTemplates } from '../../constants/remarkTemplates';
 import AttachFileIcon from '@mui/icons-material/AttachFile';
 import InfoIcon from '@mui/icons-material/Info';
 import ResolutionOptionsModal from '../../components/ResolutionOptionsModal';
@@ -1039,7 +1039,7 @@ export default function ReturnPostOrderPage({
     setRemarkAttachments([]);
   };
 
-  const handleRemarkSave = (row, remark) => {
+  const handleRemarkSave = async (row, remark) => {
     const templateText = findRemarkTemplateText(remarkTemplates, remark);
     if (!templateText) {
       saveRemarkValue(row, remark);
@@ -1047,13 +1047,14 @@ export default function ReturnPostOrderPage({
     }
     const buyerFullName = row.buyerName || row.shippingFullName || row.buyerUsername || 'Customer';
     const buyerFirstName = String(buyerFullName).trim().split(/\s+/)[0] || 'Customer';
+    const itemTitle = await resolveItemTitle(templateText, row);
     setPendingRemarkUpdate({ row, remarkValue: remark });
     setEditableRemarkMessage(
       String(templateText)
         .replace(/\{\{buyer_first_name\}\}/g, buyerFirstName)
         .replace(/\{\{buyer_name\}\}/g, buyerFullName)
         .replace(/\{\{order_id\}\}/g, row.orderId || '')
-        .replace(/\{\{item_title\}\}/g, row.itemTitle || row.productName || 'item')
+        .replace(/\{\{item_title\}\}|\{title\}/gi, itemTitle)
     );
     setRemarkAttachments([]);
   };

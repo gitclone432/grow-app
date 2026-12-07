@@ -124,6 +124,26 @@ export function findRemarkTemplateText(templates, remarkName) {
   return match?.text || '';
 }
 
+// Returns the product title for {title}. Dispute rows often store no title (or just the item ID),
+// so fall back to the live eBay listing title.
+export async function resolveItemTitle(template, row, itemId = row?.itemId) {
+  const stored = [row?.itemTitle, row?.productName, row?.rawData?.itemTitle, row?.rawData?.lineItems?.[0]?.title]
+    .map((value) => String(value || '').trim())
+    .find((value) => value && value.toLowerCase() !== 'item' && !/^\d+$/.test(value));
+  if (stored) return stored;
+
+  const sellerId = row?.seller?._id || row?.seller;
+  if (/\{\{item_title\}\}|\{title\}/i.test(template) && itemId && sellerId) {
+    try {
+      const { data } = await api.get(`/ebay/item-images/${itemId}?sellerId=${sellerId}&thumbnail=true`);
+      if (data?.title) return data.title;
+    } catch (error) {
+      console.error('Failed to fetch item title:', error);
+    }
+  }
+  return 'item';
+}
+
 export function remarkOptionsFromTemplates(templates) {
   return (templates || []).map((template, index) => ({
     _id: template.id || `remark-${index}`,
@@ -145,7 +165,7 @@ export function fillRemarkTemplate(template, order, remarkValue) {
     .replace(/\{\{buyer_first_name\}\}/g, buyerFirstName)
     .replace(/\{\{buyer_name\}\}/gi, buyerFirstName)
     .replace(/\{BUYER_NAME\}/g, buyerFirstName)
-    .replace(/\{\{item_title\}\}/g, itemTitle)
+    .replace(/\{\{item_title\}\}|\{title\}/gi, itemTitle)
     .replace(/\{\{tracking_number\}\}/g, trackingNumber)
     .replace(/\{\{shipping_carrier\}\}/g, shippingCarrier);
 
