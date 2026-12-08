@@ -14,6 +14,12 @@ import Seller from '../models/Seller.js';
 import BankAccount from '../models/BankAccount.js';
 import PayoneerFeedCache from '../models/PayoneerFeedCache.js';
 import FinancesPayoutGroupsCache from '../models/FinancesPayoutGroupsCache.js';
+import {
+  getSyncCoverage,
+  queryStoredTransactions,
+  saveStoreSync,
+  saveStoreSyncError,
+} from '../lib/financesTransactionStore.js';
 import SellerFundsSummaryCache from '../models/SellerFundsSummaryCache.js';
 import { sellerMatchesBankSellersField } from '../utils/bankAccountSellerMatch.js';
 import { applyActiveSellerScope } from '../utils/activeSellerScope.js';
@@ -30571,6 +30577,163 @@ function filterFinancesTransactionsByFeeType(transactions, feeType) {
     return targets.some((target) => types.has(target));
   });
 }
+
+// ============================================
+// STORED TRANSACTIONS (eBay → MongoDB in the background; the page reads MongoDB only)
+// ============================================
+const FINANCES_SYNC_MAX_DAYS = 100;
+let financesSyncJob = { running: false, total: 0, done: 0, current: '', saved: 0, errors: [], startedAt: null, finishedAt: null };
+
+/** Every page of one eBay list. Waits out burst limits instead of losing the store. */
+async function fetchAllFinancesPages(url, listKey, accessToken, marketplaceId, filters) {
+  const all = [];
+  const limit = 200;
+  let rateLimitRetries = 0;
+  for (let offset = 0; ;) {
+    try {
+      const response = await financesAxiosGet(url, {
+        headers: financesApiHeaders(accessToken, marketplaceId),
+        params: { filter: filters, limit, offset },
+        paramsSerializer: (p) => qs.stringify(p, { arrayFormat: 'repeat' }),
+        timeout: 90000,
+      });
+      const batch = response.data?.[listKey] || [];
+      all.push(...batch);
+      if (batch.length < limit) return all;
+      offset += limit;
+    } catch (err) {
+      if (!isFinancesRateLimitError(err) || rateLimitRetries >= 5) throw err;
+      rateLimitRetries += 1;
+      await delayMs((err.retryAfterMs || financesQuotaBlockedMs() || 60000) + 1000);
+    }
+  }
+}
+
+async function syncFinancesTransactionsForStore(seller, from, to) {
+  const syncedAt = new Date();
+  const range = `[${from.toISOString()}..${to.toISOString()}]`;
+  const rows = [];
+  // Any failed marketplace fails the store, so partial data is never marked as synced.
+  for (const marketplaceId of FINANCES_PICKER_MARKETPLACES) {
+    const sellerDoc = await resolveSellerWithEbayTokens(seller._id);
+    const accessToken = await ensureValidToken(sellerDoc);
+    const transactions = await fetchAllFinancesPages(
+      'https://apiz.ebay.com/sell/finances/v1/transaction',
+      'transactions', accessToken, marketplaceId, [`transactionDate:${range}`],
+    );
+    const payouts = await fetchAllFinancesPages(
+      'https://apiz.ebay.com/sell/finances/v1/payout',
+      'payouts', accessToken, marketplaceId, [`payoutDate:${range}`],
+    );
+    rows.push(
+      ...tagFinancesTransactionsWithMarketplace(transactions, marketplaceId),
+      ...payouts
+        .filter((p) => ['INITIATED', 'SUCCEEDED'].includes(String(p.payoutStatus || '').toUpperCase()))
+        .map((p) => normalizeFinancesPayoutRow(p, marketplaceId)),
+    );
+  }
+  return saveStoreSync({
+    sellerId: seller._id,
+    sellerName: resolveStoreDisplayName(seller),
+    rows: enrichFinancesTransactions(rows),
+    from,
+    to,
+    syncedAt,
+  });
+}
+
+/** Starts a background sync. Returns false when one is already running. */
+function startFinancesTransactionsSync(sellers, from, to) {
+  if (financesSyncJob.running) return false;
+  financesSyncJob = { running: true, total: sellers.length, done: 0, current: '', saved: 0, errors: [], startedAt: new Date(), finishedAt: null };
+  const job = financesSyncJob;
+
+  void (async () => {
+    for (const seller of sellers) {
+      job.current = resolveStoreDisplayName(seller);
+      try {
+        job.saved += await syncFinancesTransactionsForStore(seller, from, to);
+      } catch (err) {
+        const message = err.response?.data?.errors?.[0]?.message || err.message || 'Sync failed';
+        console.error(`[Finances Sync] ${job.current}:`, message);
+        job.errors.push({ sellerName: job.current, error: message });
+        await saveStoreSyncError(seller._id, message).catch(() => {});
+      }
+      job.done += 1;
+    }
+  })().finally(() => {
+    job.running = false;
+    job.current = '';
+    job.finishedAt = new Date();
+  });
+  return true;
+}
+
+export async function scheduledSyncFinancesTransactions() {
+  const sellers = await Seller.find({
+    isStoreActive: { $ne: false },
+    'ebayTokens.refresh_token': { $exists: true, $nin: [null, ''] },
+  }).select('_id user').populate('user', 'username email').lean();
+  const to = new Date();
+  // 35 days: the current month, plus status changes on the end of the previous one.
+  const from = new Date(to.getTime() - 35 * 24 * 60 * 60 * 1000);
+  return startFinancesTransactionsSync(sellers, from, to);
+}
+
+async function resolveRequestedFinancesSellers(req, sellerId) {
+  const sellers = await getSellersForEbayApiPicker(req);
+  const id = String(sellerId || '').trim();
+  if (!id || id === '__all__') return sellers;
+  return sellers.filter((s) => String(s._id) === id);
+}
+
+router.get('/finances/transactions/stored', requireAuth, requirePageAccess('FinancesTransactions'), async (req, res) => {
+  try {
+    const { fromDate, toDate } = req.query;
+    if (!fromDate || !toDate) return res.status(400).json({ success: false, error: 'fromDate and toDate are required' });
+    const sellers = await resolveRequestedFinancesSellers(req, req.query.sellerId);
+    const [result, coverage] = await Promise.all([
+      queryStoredTransactions(req.query, sellers.map((s) => s._id)),
+      getSyncCoverage(
+        sellers.map((s) => ({ sellerId: String(s._id), sellerName: resolveStoreDisplayName(s) })),
+        fromDate,
+        toDate,
+      ),
+    ]);
+    return res.json({ success: true, ...result, coverage });
+  } catch (err) {
+    console.error('[Finances Stored Transactions] Error:', err.message);
+    return res.status(500).json({ success: false, error: err.message || 'Failed to load transactions' });
+  }
+});
+
+router.post('/finances/transactions/sync', requireAuth, requirePageAccess('FinancesTransactions'), async (req, res) => {
+  try {
+    const from = new Date(req.body?.fromDate);
+    const to = new Date(Math.min(new Date(req.body?.toDate).getTime(), Date.now()));
+    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || from >= to) {
+      return res.status(400).json({ success: false, error: 'Choose a valid date range that has started' });
+    }
+    if (to - from > FINANCES_SYNC_MAX_DAYS * 24 * 60 * 60 * 1000) {
+      return res.status(400).json({ success: false, error: `Sync at most ${FINANCES_SYNC_MAX_DAYS} days at a time` });
+    }
+    const sellers = await resolveRequestedFinancesSellers(req, req.body?.sellerId);
+    if (!sellers.length) return res.status(404).json({ success: false, error: 'No connected store found' });
+    const started = startFinancesTransactionsSync(sellers, from, to);
+    return res.status(started ? 202 : 409).json({
+      success: started,
+      error: started ? undefined : 'A sync is already running. Wait for it to finish.',
+      job: financesSyncJob,
+    });
+  } catch (err) {
+    console.error('[Finances Sync] Error:', err.message);
+    return res.status(500).json({ success: false, error: err.message || 'Failed to start sync' });
+  }
+});
+
+router.get('/finances/transactions/sync-status', requireAuth, requirePageAccess('FinancesTransactions'), (req, res) => {
+  res.json({ success: true, job: financesSyncJob });
+});
 
 router.get('/finances/transactions/all', requireAuth, requirePageAccess('FinancesTransactions'), async (req, res) => {
   try {

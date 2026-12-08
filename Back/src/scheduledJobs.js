@@ -7,6 +7,7 @@ import {
   scheduledRunAutoCompatForDate,
   scheduledPollNewOrders,
   scheduledPollOrderFinances,
+  scheduledSyncFinancesTransactions,
   scheduledSyncBuyerInbox,
   scheduledFetchCancellations,
   refreshPayoneerFeedCache,
@@ -161,6 +162,14 @@ export const CRON_JOB_DEFINITIONS = [
     cronExpr: '*/30 * * * *',
     timezone: 'Asia/Kolkata',
     enabled: true,
+  },
+  {
+    jobKey: 'financesTransactionsSync',
+    label: 'Finances transactions sync',
+    description: 'Save the last 35 days of eBay Finances transactions and payouts for all connected stores, used by the Finances transactions page. Uses Sell Finances quota. Off by default.',
+    cronExpr: '15 */6 * * *',
+    timezone: 'America/Los_Angeles',
+    enabled: false,
   },
 ];
 
@@ -377,6 +386,7 @@ async function runRefundAutoAssign() {
 }
 
 const CRON_JOB_HANDLERS = {
+  financesTransactionsSync: scheduledSyncFinancesTransactions,
   refundAutoAssign: runRefundAutoAssign,
   dailyTimerAutoStop: runDailyTimerAutoStop,
   csvAutoUpload: runCsvAutoUpload,

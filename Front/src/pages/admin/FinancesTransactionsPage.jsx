@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 import {
   Alert,
@@ -34,6 +34,7 @@ import api from '../../lib/api';
 import GrowMentalityLoader from '../../components/GrowMentalityLoader.jsx';
 import MarketingCollapsibleFilters from '../../components/marketing/MarketingCollapsibleFilters.jsx';
 import ColumnSelector from '../../components/ColumnSelector.jsx';
+import FinancesSummaryCards from '../../components/finances/FinancesSummaryCards.jsx';
 import { useEbayConnectedSellers } from '../../hooks/useEbayConnectedSellers.js';
 import {
   TRANSACTION_STATUS_DOCS,
@@ -42,7 +43,6 @@ import {
   TRANSACTION_TYPE_OPTIONS,
   FEE_TYPE_DOCS,
   FEE_TYPE_OPTIONS,
-  feeTypeLabel,
   formatFeeTypeDisplay,
   transactionStatusDescription,
   transactionStatusLabel,
@@ -52,7 +52,6 @@ import {
 import {
   buildFinancesOrderIdIndexes,
   collectTransactionFeeTypes,
-  compareFinancesTransactionRows,
   isStoreSubscriptionFeeFilter,
   resolveFinancesItemId,
   resolveFinancesOrderId,
@@ -70,7 +69,6 @@ import {
 import { ALL_MARKETPLACES_VALUE } from '../../lib/marketingConstants.js';
 import {
   PT_TIMEZONE,
-  formatYyyyMmDdPt,
   getPTDayBoundsUTC,
   getTodayPtDateString,
 } from '../../lib/pacificDate.js';
@@ -116,18 +114,18 @@ const EBAY_DOCS =
 const ALL_STORES_VALUE = '__all__';
 const MARKETPLACES = ['EBAY_US', 'EBAY_GB', 'EBAY_AU', 'EBAY_CA', 'EBAY_DE'];
 const PAGE_SIZES = [25, 50, 100, 200];
-const ALL_STORES_PER_SELLER_LIMIT = 50;
+const SYNC_POLL_MS = 3000;
 
 const BOOKING_COLORS = {
   CREDIT: 'success',
   DEBIT: 'error',
 };
 
-function buildDefaultPtDateRange() {
-  const to = getTodayPtDateString();
-  const anchor = new Date(`${to}T12:00:00.000Z`);
-  anchor.setUTCDate(anchor.getUTCDate() - 30);
-  return { from: formatYyyyMmDdPt(anchor), to };
+/** First and last day of a YYYY-MM month. */
+function monthRange(month) {
+  const [year, monthNumber] = month.split('-').map(Number);
+  const lastDay = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
+  return { from: `${month}-01`, to: `${month}-${String(lastDay).padStart(2, '0')}` };
 }
 
 function formatDate(value) {
@@ -382,7 +380,7 @@ function TransactionRow({ txn, expanded, onToggle, orderIdIndexes, showColumn, t
 }
 
 export default function FinancesTransactionsPage() {
-  const defaultPtRange = useMemo(() => buildDefaultPtDateRange(), []);
+  const defaultPtRange = useMemo(() => monthRange(getTodayPtDateString().slice(0, 7)), []);
 
   const { sellers, loading: sellersLoading } = useEbayConnectedSellers();
   const [sellerId, setSellerId] = useState(ALL_STORES_VALUE);
@@ -399,14 +397,16 @@ export default function FinancesTransactionsPage() {
   const [pageSize, setPageSize] = useState(50);
   const [offset, setOffset] = useState(0);
 
+  const [bookingEntry, setBookingEntry] = useState('');
   const [rows, setRows] = useState([]);
-  const [allRows, setAllRows] = useState([]);
-  const [storeErrors, setStoreErrors] = useState([]);
   const [total, setTotal] = useState(null);
-  const [sourceMarketplace, setSourceMarketplace] = useState('');
+  const [summary, setSummary] = useState(null);
+  const [coverage, setCoverage] = useState(null);
+  const [syncJob, setSyncJob] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [loaded, setLoaded] = useState(false);
+  const requestRef = useRef(0);
   const [expandedId, setExpandedId] = useState('');
   const [sortBy, setSortBy] = useState('transactionDate');
   const [sortOrder, setSortOrder] = useState('desc');
@@ -436,14 +436,19 @@ export default function FinancesTransactionsPage() {
     return sellers.find((s) => String(s._id) === String(sellerId))?.user?.username || '';
   }, [isAllStores, sellers, sellerId]);
 
+  const rangeValid = Boolean(fromDate && toDate && fromDate <= toDate);
+
   const sharedParams = useMemo(() => {
+    if (!rangeValid) return null;
     const params = {
+      sellerId,
       marketplace,
       fromDate: getPTDayBoundsUTC(fromDate).start.toISOString(),
       toDate: getPTDayBoundsUTC(toDate).end.toISOString(),
     };
     if (transactionStatus) params.transactionStatus = transactionStatus;
     if (transactionType) params.transactionType = transactionType;
+    if (bookingEntry) params.bookingEntry = bookingEntry;
     if (feeType) params.feeType = feeType;
     if (orderId.trim()) params.orderId = orderId.trim();
     if (payoutId.trim()) params.payoutId = payoutId.trim();
@@ -451,11 +456,14 @@ export default function FinancesTransactionsPage() {
     if (transactionId.trim()) params.transactionId = transactionId.trim();
     return params;
   }, [
+    rangeValid,
+    sellerId,
     marketplace,
     fromDate,
     toDate,
     transactionStatus,
     transactionType,
+    bookingEntry,
     feeType,
     orderId,
     payoutId,
@@ -463,101 +471,85 @@ export default function FinancesTransactionsPage() {
     transactionId,
   ]);
 
-  const loadAllStoresTransactions = useCallback(async () => {
+  /** Reads saved data only; eBay is called by the sync below. */
+  const loadTransactions = useCallback(async () => {
+    if (!sharedParams) return;
+    const requestId = ++requestRef.current;
     setLoading(true);
     setError('');
-    setStoreErrors([]);
     try {
-      const { data } = await api.get('/ebay/finances/transactions/all', {
-        params: {
-          ...sharedParams,
-          perSellerLimit: ALL_STORES_PER_SELLER_LIMIT,
-        },
-        timeout: 120000,
+      const { data } = await api.get('/ebay/finances/transactions/stored', {
+        params: { ...sharedParams, limit: pageSize, offset, sortBy, sortOrder },
       });
+      if (requestId !== requestRef.current) return;
       if (!data.success) throw new Error(data.error || 'Failed to load transactions');
-      const merged = Array.isArray(data.transactions) ? data.transactions : [];
-      setAllRows(merged);
-      setRows([]);
-      setTotal(merged.length);
-      setSourceMarketplace(data.marketplaceId || '');
-      setStoreErrors(Array.isArray(data.errors) ? data.errors : []);
-      setExpandedId('');
-      setLoaded(true);
-    } catch (err) {
-      setError(parseApiError(err, 'Failed to load transactions'));
-      setAllRows([]);
-      setRows([]);
-      setTotal(null);
-      setStoreErrors([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [sharedParams]);
-
-  const loadSingleSellerTransactions = useCallback(async () => {
-    if (!sellerId) return;
-    setLoading(true);
-    setError('');
-    setStoreErrors([]);
-    try {
-      const { data } = await api.get('/ebay/finances/transactions', {
-        params: {
-          ...sharedParams,
-          sellerId,
-          limit: pageSize,
-          offset,
-        },
-        timeout: 90000,
-      });
-      if (!data.success) throw new Error(data.error || 'Failed to load transactions');
-      setAllRows([]);
-      setRows(Array.isArray(data.transactions) ? data.transactions : []);
+      setRows(data.transactions || []);
       setTotal(data.total ?? null);
-      setSourceMarketplace(data.marketplaceId || '');
+      setSummary(data.summary || null);
+      setCoverage(data.coverage || null);
       setExpandedId('');
       setLoaded(true);
     } catch (err) {
+      if (requestId !== requestRef.current) return;
       setError(parseApiError(err, 'Failed to load transactions'));
       setRows([]);
-      setAllRows([]);
       setTotal(null);
+      setSummary(null);
+      setCoverage(null);
     } finally {
-      setLoading(false);
+      if (requestId === requestRef.current) setLoading(false);
     }
-  }, [sellerId, sharedParams, pageSize, offset]);
-
-  const loadTransactions = useCallback(() => {
-    if (!sellerId) return Promise.resolve();
-    return isAllStores ? loadAllStoresTransactions() : loadSingleSellerTransactions();
-  }, [sellerId, isAllStores, loadAllStoresTransactions, loadSingleSellerTransactions]);
+  }, [sharedParams, pageSize, offset, sortBy, sortOrder]);
 
   useEffect(() => {
-    if (!sellerId || sellersLoading) return;
     void loadTransactions();
-  }, [sellerId, sellersLoading, isAllStores, sharedParams, pageSize, offset, loadTransactions]);
+  }, [loadTransactions]);
 
-  const orderIdIndexes = useMemo(
-    () => buildFinancesOrderIdIndexes(isAllStores ? allRows : rows),
-    [isAllStores, allRows, rows],
-  );
+  const fetchSyncStatus = useCallback(async () => {
+    try {
+      const { data } = await api.get('/ebay/finances/transactions/sync-status');
+      setSyncJob(data.job || null);
+    } catch {
+      // Try again on the next poll.
+    }
+  }, []);
 
-  const sortedRows = useMemo(() => {
-    const source = isAllStores ? allRows : rows;
-    const resolveOrder = (txn) => resolveFinancesOrderId(txn, orderIdIndexes);
-    return [...source].sort((a, b) => compareFinancesTransactionRows(
-      a,
-      b,
-      sortBy,
-      sortOrder,
-      resolveOrder,
-    ));
-  }, [isAllStores, allRows, rows, sortBy, sortOrder, orderIdIndexes]);
+  useEffect(() => {
+    void fetchSyncStatus();
+  }, [fetchSyncStatus]);
 
-  const displayRows = useMemo(() => {
-    if (isAllStores) return sortedRows.slice(offset, offset + pageSize);
-    return sortedRows;
-  }, [isAllStores, sortedRows, offset, pageSize]);
+  const syncing = Boolean(syncJob?.running);
+  useEffect(() => {
+    if (!syncing) return undefined;
+    const timer = setInterval(() => void fetchSyncStatus(), SYNC_POLL_MS);
+    return () => clearInterval(timer);
+  }, [syncing, fetchSyncStatus]);
+
+  // Reload as each store finishes, so results appear during a long sync.
+  const loadRef = useRef(loadTransactions);
+  loadRef.current = loadTransactions;
+  const syncProgress = syncJob ? `${syncJob.startedAt}-${syncJob.done}-${syncJob.running}` : '';
+  const previousProgress = useRef('');
+  useEffect(() => {
+    if (previousProgress.current && previousProgress.current !== syncProgress) void loadRef.current();
+    previousProgress.current = syncProgress;
+  }, [syncProgress]);
+
+  const startSync = async () => {
+    if (!sharedParams) return;
+    setError('');
+    try {
+      const { data } = await api.post('/ebay/finances/transactions/sync', {
+        sellerId,
+        fromDate: sharedParams.fromDate,
+        toDate: sharedParams.toDate,
+      });
+      setSyncJob(data.job);
+    } catch (err) {
+      if (err.response?.data?.job) setSyncJob(err.response.data.job);
+      setError(parseApiError(err, 'Failed to start sync'));
+    }
+  };
 
   const handleSort = (column) => {
     setOffset(0);
@@ -572,6 +564,7 @@ export default function FinancesTransactionsPage() {
   const resetFilters = () => {
     setTransactionStatus('');
     setTransactionType('');
+    setBookingEntry('');
     setFeeType('');
     setFromDate(defaultPtRange.from);
     setToDate(defaultPtRange.to);
@@ -583,18 +576,16 @@ export default function FinancesTransactionsPage() {
     setOffset(0);
   };
 
-  const pageStart = displayRows.length === 0 ? 0 : offset + 1;
-  const pageEnd = offset + displayRows.length;
+  const pageStart = rows.length === 0 ? 0 : offset + 1;
+  const pageEnd = offset + rows.length;
   const hasPrev = offset > 0;
-  const hasNext = isAllStores
-    ? offset + pageSize < allRows.length
-    : displayRows.length >= pageSize;
+  const hasNext = total != null && offset + rows.length < total;
   const pageCount = total != null ? Math.max(1, Math.ceil(total / pageSize)) : null;
   const statusHint = transactionStatus ? transactionStatusDescription(transactionStatus) : '';
   const typeHint = transactionType ? transactionTypeDescription(transactionType) : '';
   const displayOrderIdIndexes = useMemo(
-    () => buildFinancesOrderIdIndexes(displayRows),
-    [displayRows],
+    () => buildFinancesOrderIdIndexes(rows),
+    [rows],
   );
 
   const showColumn = useCallback(
@@ -622,6 +613,7 @@ export default function FinancesTransactionsPage() {
     if (transactionType) {
       chips.push({ key: 'type', label: transactionTypeLabel(transactionType) });
     }
+    if (bookingEntry) chips.push({ key: 'entry', label: bookingEntry === 'CREDIT' ? 'Credit entries' : 'Debit entries' });
     if (feeType) {
       chips.push({ key: 'feeType', label: formatFeeTypeDisplay(feeType) });
     }
@@ -635,12 +627,16 @@ export default function FinancesTransactionsPage() {
     toDate,
     transactionStatus,
     transactionType,
+    bookingEntry,
     feeType,
     orderId,
     payoutId,
     buyerUsername,
     transactionId,
   ]);
+
+  const month = fromDate.slice(0, 7);
+  const isWholeMonth = Boolean(month) && monthRange(month).from === fromDate && monthRange(month).to === toDate;
 
   return (
     <Box sx={{ p: { xs: 2, sm: 3 }, maxWidth: 1400, mx: 'auto' }}>
@@ -669,10 +665,12 @@ export default function FinancesTransactionsPage() {
         <Button
           variant="contained"
           startIcon={<RefreshIcon />}
-          onClick={() => void loadTransactions()}
-          disabled={loading || !sellerId || sellers.length === 0}
+          onClick={() => void startSync()}
+          disabled={syncing || !rangeValid || sellers.length === 0}
         >
-          {loading ? 'Loading…' : 'Refresh from eBay'}
+          {syncing
+            ? `Syncing ${syncJob.done}/${syncJob.total}…`
+            : `Sync ${isAllStores ? 'all stores' : 'this store'} from eBay`}
         </Button>
       </Stack>
 
@@ -695,6 +693,23 @@ export default function FinancesTransactionsPage() {
                 ))}
               </Select>
             </FormControl>
+          </Grid>
+          <Grid item xs={12} sm={6} md={4}>
+            <TextField
+              fullWidth
+              size="small"
+              type="month"
+              label="Month (PT)"
+              value={isWholeMonth ? month : ''}
+              onChange={(e) => {
+                if (!e.target.value) return;
+                const range = monthRange(e.target.value);
+                setFromDate(range.from);
+                setToDate(range.to);
+                setOffset(0);
+              }}
+              InputLabelProps={{ shrink: true }}
+            />
           </Grid>
           <Grid item xs={12} sm={6} md={4}>
             <FormControl fullWidth size="small">
@@ -774,7 +789,7 @@ export default function FinancesTransactionsPage() {
             <TextField fullWidth size="small" label="Buyer username" value={buyerUsername} onChange={(e) => setBuyerUsername(e.target.value)} placeholder="Optional" />
           </Grid>
           <Grid item xs={12} sm={6} md={3}>
-            <TextField fullWidth size="small" label="Transaction ID" value={transactionId} onChange={(e) => setTransactionId(e.target.value)} placeholder="Requires type" />
+            <TextField fullWidth size="small" label="Transaction ID" value={transactionId} onChange={(e) => setTransactionId(e.target.value)} placeholder="Optional" />
           </Grid>
           <Grid item xs={12} sm={6} md={3}>
             <FormControl fullWidth size="small">
@@ -797,25 +812,25 @@ export default function FinancesTransactionsPage() {
 
       {error ? <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert> : null}
 
-      {storeErrors.length > 0 ? (
-        <Alert severity="warning" sx={{ mb: 2 }}>
-          {storeErrors.length} store(s) failed: {storeErrors.slice(0, 3).map((e) => `${e.sellerName}: ${e.error}`).join(' · ')}
-          {storeErrors.length > 3 ? ` · +${storeErrors.length - 3} more` : ''}
+      {syncing ? (
+        <Alert severity="info" sx={{ mb: 2 }}>
+          Syncing from eBay: {syncJob.done} of {syncJob.total} stores done
+          {syncJob.current ? ` · now ${syncJob.current}` : ''}. You can keep using the page.
         </Alert>
       ) : null}
 
-      {!error && feeType ? (
-        <Alert severity="info" sx={{ mb: 2 }}>
-          <Typography variant="body2">
-            Showing transactions with fee type <strong>{feeTypeLabel(feeType)}</strong>
-            {isStoreSubscriptionFeeFilter(feeType)
-              ? ' (matches OTHER_FEES and STORE_SUBSCRIPTION_FEE from eBay)'
-              : ' on the transaction or in line-item fees'}
-            .
-            {isAllStores
-              ? ' Each store scans up to 2,000 NON_SALE_CHARGE transactions when this filter is active.'
-              : ' Scans up to 2,000 transactions in the date range.'}
-          </Typography>
+      {!syncing && coverage?.missing?.length > 0 ? (
+        <Alert severity="warning" sx={{ mb: 2 }}>
+          {coverage.missing.length} of {coverage.storeCount} store(s) are not fully synced for these dates, so totals may be incomplete:{' '}
+          {coverage.missing.slice(0, 5).join(', ')}
+          {coverage.missing.length > 5 ? ` +${coverage.missing.length - 5} more` : ''}. Use the Sync button to fetch them.
+        </Alert>
+      ) : null}
+
+      {coverage?.errors?.length > 0 ? (
+        <Alert severity="warning" sx={{ mb: 2 }}>
+          Last sync failed for {coverage.errors.length} store(s): {coverage.errors.slice(0, 3).map((e) => `${e.sellerName}: ${e.error}`).join(' · ')}
+          {coverage.errors.length > 3 ? ` · +${coverage.errors.length - 3} more` : ''}
         </Alert>
       ) : null}
 
@@ -836,21 +851,25 @@ export default function FinancesTransactionsPage() {
         <GrowMentalityLoader label="Loading transactions…" minHeight={360} />
       ) : (
         <>
+          <FinancesSummaryCards
+            summary={summary}
+            transactionType={transactionType}
+            bookingEntry={bookingEntry}
+            onSelectType={(value) => { setTransactionType(value); setOffset(0); }}
+            onSelectEntry={(value) => { setBookingEntry(value); setOffset(0); }}
+          />
+
           <Stack direction="row" alignItems="flex-start" justifyContent="space-between" sx={{ mb: 2, gap: 1 }}>
             <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ flex: 1 }}>
             <Chip label={`Showing ${pageStart}–${pageEnd}${total != null ? ` of ${total.toLocaleString()}` : ''}`} variant="outlined" />
-            {sourceMarketplace ? (
-              <Chip
-                size="small"
-                label={sourceMarketplace === ALL_MARKETPLACES_VALUE || sourceMarketplace === 'ALL'
-                  ? 'All Marketplaces'
-                  : sourceMarketplace}
-                variant="outlined"
-              />
-            ) : null}
+            <Chip
+              size="small"
+              label={marketplace === ALL_MARKETPLACES_VALUE ? 'All Marketplaces' : marketplace}
+              variant="outlined"
+            />
             {selectedSellerName ? <Chip size="small" label={selectedSellerName} variant="outlined" /> : null}
-            {isAllStores ? (
-              <Chip size="small" label={`Up to ${ALL_STORES_PER_SELLER_LIMIT} per store`} variant="outlined" />
+            {coverage?.oldestSyncedAt ? (
+              <Chip size="small" label={`Synced ${formatDate(coverage.oldestSyncedAt)}`} variant="outlined" />
             ) : null}
             {appliedFilterChips.map((chip) => (
               <Chip key={chip.key} size="small" label={chip.label} variant="outlined" />
@@ -908,14 +927,14 @@ export default function FinancesTransactionsPage() {
                   </TableRow>
                 </TableHead>
                 <TableBody>
-                  {displayRows.length === 0 ? (
+                  {rows.length === 0 ? (
                     <TableRow>
                       <TableCell colSpan={tableColSpan} align="center" sx={{ py: 4 }}>
-                        <Typography color="text.secondary">No transactions returned for this store and filters.</Typography>
+                        <Typography color="text.secondary">No saved transactions for these filters. Sync from eBay if this period has not been fetched yet.</Typography>
                       </TableCell>
                     </TableRow>
                   ) : (
-                    displayRows.map((txn) => {
+                    rows.map((txn) => {
                       const rowKey = `${txn.sellerId || 'one'}-${txn.transactionId || `${resolveFinancesOrderId(txn, displayOrderIdIndexes)}-${txn.transactionDate}`}`;
                       return (
                         <TransactionRow
