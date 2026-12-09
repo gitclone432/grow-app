@@ -95,6 +95,7 @@ import {
   findRemarkTemplateText,
   loadRemarkTemplates,
   remarkOptionsFromTemplates,
+  withCurrentRemark,
   saveRemarkTemplates
 } from '../../constants/remarkTemplates';
 import {
@@ -6209,7 +6210,7 @@ function FulfillmentDashboard() {
                             <TableCell>
                               <AutoSaveSelect
                                 value={order.remark || ''}
-                                options={remarkOptionsFromTemplates(remarkTemplates)}
+                                options={withCurrentRemark(remarkOptionsFromTemplates(remarkTemplates), order.remark)}
                                 onSave={(val) => handleRemarkUpdate(order._id, val)}
                                 onManage={() => setManageRemarkTemplatesOpen(true)}
                                 manageLabel="Manage Templates"

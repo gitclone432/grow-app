@@ -66,6 +66,7 @@ import {
   resolveItemTitle,
   loadRemarkTemplates,
   remarkOptionsFromTemplates,
+  withCurrentRemark,
 } from '../../constants/remarkTemplates';
 import ChatModal from '../../components/ChatModal';
 import RemarkUpdatedInfo, { remarkAuditFrom } from '../../components/RemarkUpdatedInfo';
@@ -3177,7 +3178,7 @@ export default function InrApiPage({
                   <TableCell sx={{ ...denseCellSx, whiteSpace: 'normal', minWidth: 150 }}>
                     <AutoSaveSelect
                       value={row.remark || ''}
-                      options={remarkOptionsFromTemplates(remarkTemplates)}
+                      options={withCurrentRemark(remarkOptionsFromTemplates(remarkTemplates), row.remark)}
                       onSave={(val) => handleRemarkUpdate(row.caseId || row.paymentDisputeId, val)}
                     />
                     <RemarkUpdatedInfo by={row.remarkUpdatedBy} at={row.remarkUpdatedAt} />
