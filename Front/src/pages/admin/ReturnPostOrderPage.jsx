@@ -57,7 +57,7 @@ import { downloadCSV, prepareCSVData } from '../../utils/csvExport';
 import { fetchAllPages } from '../../lib/fetchAllPages';
 import ColumnSelector from '../../components/ColumnSelector';
 import ChatModal from '../../components/ChatModal';
-import { findRemarkTemplateText, resolveItemTitle, loadRemarkTemplates, remarkOptionsFromTemplates } from '../../constants/remarkTemplates';
+import { findRemarkTemplateText, resolveItemTitle, loadRemarkTemplates, remarkOptionsFromTemplates, withCurrentRemark } from '../../constants/remarkTemplates';
 import AttachFileIcon from '@mui/icons-material/AttachFile';
 import InfoIcon from '@mui/icons-material/Info';
 import ResolutionOptionsModal from '../../components/ResolutionOptionsModal';
@@ -1941,7 +1941,7 @@ export default function ReturnPostOrderPage({
                           <MenuItem value="">
                             <em style={{ color: '#aaa' }}>- Select -</em>
                           </MenuItem>
-                          {remarkOptionsFromTemplates(remarkTemplates).map((opt) => (
+                          {withCurrentRemark(remarkOptionsFromTemplates(remarkTemplates), row.remark).map((opt) => (
                             <MenuItem key={opt._id || opt.name} value={opt.name}>{opt.name}</MenuItem>
                           ))}
                         </Select>

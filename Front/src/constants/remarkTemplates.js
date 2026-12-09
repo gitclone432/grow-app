@@ -151,6 +151,15 @@ export function remarkOptionsFromTemplates(templates) {
   }));
 }
 
+// Keeps an order's saved remark selectable even if its template was deleted/renamed,
+// so deleting a template never blanks the remark on existing orders.
+export function withCurrentRemark(options, currentValue) {
+  const list = options || [];
+  const current = String(currentValue || '').trim();
+  if (!current || list.some((option) => option.name === current)) return list;
+  return [...list, { _id: `current-${current}`, name: current }];
+}
+
 // Fills the {{variables}} of a remark template from an order (same rules as the Fulfillment dashboard).
 export function fillRemarkTemplate(template, order, remarkValue) {
   if (!template || !order) return template;

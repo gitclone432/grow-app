@@ -61,6 +61,7 @@ import {
   findRemarkTemplateText, resolveItemTitle, 
   loadRemarkTemplates,
   remarkOptionsFromTemplates,
+  withCurrentRemark,
   saveRemarkTemplates
 } from '../../constants/remarkTemplates';
 import { yellowFilledButtonSx, yellowOutlinedButtonSx } from '../../theme/tableStyles.js';
@@ -1979,7 +1980,7 @@ export default function CancellationSearchPage({
                       <TableCell>
                         <AutoSaveSelect
                           value={row.remark || ''}
-                          options={remarkOptionsFromTemplates(remarkTemplates)}
+                          options={withCurrentRemark(remarkOptionsFromTemplates(remarkTemplates), row.remark)}
                           onSave={(val) => handleRemarkUpdate(row.cancelId, val)}
                           onManage={() => setManageRemarkTemplatesOpen(true)}
                           manageLabel="Manage Templates"

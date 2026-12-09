@@ -4386,7 +4386,8 @@ router.get('/stored-orders', async (req, res) => {
           query.$and = [noRemarkCondition, noManualTrackingCondition];
         }
       } else {
-        query.remark = remark;
+        // Case-insensitive exact match: "Not yet shipped" must also find "Not Yet Shipped"
+        query.remark = { $regex: new RegExp(`^\\s*${escapeRegexLiteral(String(remark).trim())}\\s*$`, 'i') };
       }
     }
 

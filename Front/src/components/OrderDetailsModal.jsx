@@ -31,7 +31,8 @@ import api from '../lib/api';
 import {
   findRemarkTemplateText,
   loadRemarkTemplates,
-  remarkOptionsFromTemplates
+  remarkOptionsFromTemplates,
+  withCurrentRemark
 } from '../constants/remarkTemplates';
 import { loadIssueReasonOptions, withCurrentIssueReason } from '../constants/issueReasons';
 
@@ -771,7 +772,7 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
             sx={fieldSx}
           >
             <MenuItem value="">- Select -</MenuItem>
-            {remarkOptions.map((option) => (
+            {withCurrentRemark(remarkOptions, order?.remark).map((option) => (
               <MenuItem key={option._id || option.name} value={option.name}>
                 {option.name}
               </MenuItem>
