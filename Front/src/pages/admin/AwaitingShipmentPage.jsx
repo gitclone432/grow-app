@@ -62,6 +62,7 @@ import {
   findRemarkTemplateText,
   loadRemarkTemplates,
   remarkOptionsFromTemplates,
+  withCurrentRemark,
   saveRemarkTemplates
 } from '../../constants/remarkTemplates';
 import AwaitingShipmentSkeleton from '../../components/skeletons/AwaitingShipmentSkeleton';
@@ -1680,8 +1681,8 @@ export default function AwaitingShipmentPage() {
               onChange={(e) => handleRemarkUpdate(order._id, e.target.value)}
             >
               <MenuItem value="">Select Remark</MenuItem>
-              {remarkTemplates.map((template) => (
-                <MenuItem key={template.id} value={template.name}>{template.name}</MenuItem>
+              {withCurrentRemark(remarkOptionsFromTemplates(remarkTemplates), order.remark).map((template) => (
+                <MenuItem key={template._id} value={template.name}>{template.name}</MenuItem>
               ))}
               <MenuItem value="__manage_templates__" sx={{ borderTop: '1px solid', borderColor: 'divider' }}>
                 Manage Templates

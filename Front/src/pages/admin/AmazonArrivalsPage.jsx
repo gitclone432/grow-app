@@ -53,6 +53,7 @@ import {
   findRemarkTemplateText,
   loadRemarkTemplates,
   remarkOptionsFromTemplates,
+  withCurrentRemark,
   saveRemarkTemplates
 } from '../../constants/remarkTemplates';
 import AmazonArrivalsSkeleton from '../../components/skeletons/AmazonArrivalsSkeleton';
@@ -292,7 +293,8 @@ export default function AmazonArrivalsPage() {
   const remarkCountCards = useMemo(
     () => REMARK_COUNT_CARDS.map(card => ({
       ...card,
-      count: remarkCounts?.[card.key] || 0
+      count: Object.entries(remarkCounts || {}).reduce(
+        (sum, [name, n]) => (String(name).trim().toLowerCase() === card.key.toLowerCase() ? sum + n : sum), 0)
     })),
     [remarkCounts]
   );
@@ -1183,8 +1185,8 @@ export default function AmazonArrivalsPage() {
                             onChange={(e) => handleRemarkUpdate(order._id, e.target.value)}
                           >
                             <MenuItem value="">Select Remark</MenuItem>
-                            {remarkTemplates.map((template) => (
-                              <MenuItem key={template.id} value={template.name}>{template.name}</MenuItem>
+                            {withCurrentRemark(remarkOptionsFromTemplates(remarkTemplates), order.remark).map((template) => (
+                              <MenuItem key={template._id} value={template.name}>{template.name}</MenuItem>
                             ))}
                             <MenuItem value="__manage_templates__" sx={{ borderTop: '1px solid', borderColor: 'divider' }}>
                               Manage Templates
