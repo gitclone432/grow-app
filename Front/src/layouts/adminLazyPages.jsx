@@ -78,6 +78,7 @@ export const SellerFundsPage = lazy(() => import('../pages/admin/SellerFundsPage
 export const TransactionSummaryPage = lazy(() => import('../pages/admin/TransactionSummaryPage.jsx'));
 export const FinancesTransactionsPage = lazy(() => import('../pages/admin/FinancesTransactionsPage.jsx'));
 export const FinancesPayoutGroupsPage = lazy(() => import('../pages/admin/FinancesPayoutGroupsPage.jsx'));
+export const AdCampaignsPage = lazy(() => import('../pages/admin/AdCampaignsPage.jsx'));
 export const AdsAndMarketingPage = lazy(() => import('../pages/admin/AdsAndMarketingPage.jsx'));
 export const MarketingCampaignsPage = lazy(() => import('../pages/admin/MarketingCampaignsPage.jsx'));
 export const MarketingPromotionsPage = lazy(() => import('../pages/admin/MarketingPromotionsPage.jsx'));
