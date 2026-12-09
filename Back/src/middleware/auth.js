@@ -131,6 +131,7 @@ export const PAGE_DEFAULT_ROLES = {
   'CronJobs': ['superadmin'],
   'InfraUsage': ['superadmin'],
   'AffiliateOrders': ['superadmin', 'fulfillmentadmin', 'hoc', 'compliancemanager'],
+  'Refunds': ['superadmin', 'fulfillmentadmin', 'hoc', 'compliancemanager'],
 
   // eBay Parameters
   'StoreOverview': ['superadmin', 'listingadmin'],
@@ -154,6 +155,7 @@ export const PAGE_DEFAULT_ROLES = {
   'EndListingByDate': ['superadmin', 'listingadmin'],
   'PrecheckAiUsage': ['superadmin', 'listingadmin'],
   'AdsAndMarketing': ['superadmin', 'listingadmin'],
+  'AdCampaigns': ['superadmin', 'listingadmin'],
   'MarketingCampaigns': ['superadmin', 'listingadmin'],
   'MarketingPromotions': ['superadmin', 'listingadmin'],
   'SellerFunds': ['superadmin', 'listingadmin'],
@@ -191,10 +193,12 @@ export const PAGE_DEFAULT_ROLES = {
   'UserPerformance': ['superadmin'],
   // Etsy
   'EtsyProducts': ['superadmin', 'listingadmin'],
+  'EtsyProductSheet': ['superadmin', 'listingadmin'],
   'EtsyOrderFulfilment': ['superadmin', 'listingadmin'],
   'EtsyTracking': ['superadmin', 'listingadmin'],
   'EtsyOrderAnalytics': ['superadmin', 'listingadmin'],
   'EtsyProfitSheet': ['superadmin', 'listingadmin'],
+  'EtsyReturnLabels': ['superadmin', 'listingadmin'],
   'EtsyDashboard': ['superadmin', 'listingadmin'],
 
   // eBay Buying

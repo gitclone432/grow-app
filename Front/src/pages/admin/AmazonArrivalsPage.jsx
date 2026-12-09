@@ -45,12 +45,15 @@ import BuyerMessageSentIndicator from '../../components/BuyerMessageSentIndicato
 import ChatModal from '../../components/ChatModal';
 import OrderDetailsModal from '../../components/OrderDetailsModal';
 import RemarkTemplateManagerModal from '../../components/RemarkTemplateManagerModal';
+import RemarkUpdatedInfo, { remarkAuditFrom } from '../../components/RemarkUpdatedInfo';
 import SectionCard from '../../components/SectionCard.jsx';
 import { tableContainerSx, tableHeaderCellSx, tableBodyRowSx, yellowOutlinedButtonSx } from '../../theme/tableStyles.js';
 import {
+  addShippedDeliveryDate,
   findRemarkTemplateText,
   loadRemarkTemplates,
   remarkOptionsFromTemplates,
+  withCurrentRemark,
   saveRemarkTemplates
 } from '../../constants/remarkTemplates';
 import AmazonArrivalsSkeleton from '../../components/skeletons/AmazonArrivalsSkeleton';
@@ -290,7 +293,8 @@ export default function AmazonArrivalsPage() {
   const remarkCountCards = useMemo(
     () => REMARK_COUNT_CARDS.map(card => ({
       ...card,
-      count: remarkCounts?.[card.key] || 0
+      count: Object.entries(remarkCounts || {}).reduce(
+        (sum, [name, n]) => (String(name).trim().toLowerCase() === card.key.toLowerCase() ? sum + n : sum), 0)
     })),
     [remarkCounts]
   );
@@ -492,13 +496,14 @@ export default function AmazonArrivalsPage() {
     setOrders(prev => prev.map(o => (o._id === orderId ? { ...o, fulfillmentNotes: value } : o)));
   };
 
-  const replaceTemplateVariables = (template, order) => {
+  const replaceTemplateVariables = (template, order, remarkValue) => {
     const buyerFullName = order?.buyer?.buyerRegistrationAddress?.fullName || order?.buyerUsername || 'Customer';
     const buyerFirstName = buyerFullName.split(' ')[0] || 'Customer';
-    return template
+    return addShippedDeliveryDate(template
       .replace(/\{\{buyer_first_name\}\}/g, buyerFirstName)
       .replace(/\{\{buyer_name\}\}/g, buyerFullName)
-      .replace(/\{\{order_id\}\}/g, order?.orderId || '');
+      .replace(/\{\{item_title\}\}|\{title\}/gi, order?.lineItems?.[0]?.title || order?.productName || 'item')
+      .replace(/\{\{order_id\}\}/g, order?.orderId || ''), remarkValue, order);
   };
 
   const updateRemarkCountCards = (previousRemark, nextRemark) => {
@@ -520,13 +525,13 @@ export default function AmazonArrivalsPage() {
         ? String(remarkValue).trim()
         : null;
       const previousRemark = orders.find(o => o._id === orderId)?.remark || null;
-      await api.patch(`/ebay/orders/${orderId}/manual-fields`, { remark: normalizedRemark });
+      const { data } = await api.patch(`/ebay/orders/${orderId}/manual-fields`, { remark: normalizedRemark });
       updateRemarkCountCards(previousRemark, normalizedRemark);
       if (normalizedRemark === 'Delivered') {
         // Remove the delivered order from the arrivals list
         setOrders(prev => prev.filter(o => o._id !== orderId));
       } else {
-        setOrders(prev => prev.map(o => (o._id === orderId ? { ...o, remark: normalizedRemark } : o)));
+        setOrders(prev => prev.map(o => (o._id === orderId ? { ...o, remark: normalizedRemark, ...remarkAuditFrom(data?.order) } : o)));
       }
       return true;
     } catch (err) {
@@ -538,7 +543,7 @@ export default function AmazonArrivalsPage() {
   const sendAutoMessageForRemark = async (order, remarkValue) => {
     const template = findRemarkTemplateText(remarkTemplates, remarkValue);
     if (!template) return false;
-    const messageBody = replaceTemplateVariables(template, order);
+    const messageBody = replaceTemplateVariables(template, order, remarkValue);
 
     await api.post('/ebay/send-message', {
       orderId: order.orderId,
@@ -646,7 +651,7 @@ export default function AmazonArrivalsPage() {
     const hasTemplate = findRemarkTemplateText(remarkTemplates, remarkValue);
     if (order && hasTemplate) {
       const templateText = findRemarkTemplateText(remarkTemplates, remarkValue);
-      const replacedText = replaceTemplateVariables(templateText, order);
+      const replacedText = replaceTemplateVariables(templateText, order, remarkValue);
       setPendingRemarkUpdate({ orderId, remarkValue, order });
       setEditableRemarkMessage(replacedText);
       setRemarkAttachments([]);
@@ -1180,13 +1185,14 @@ export default function AmazonArrivalsPage() {
                             onChange={(e) => handleRemarkUpdate(order._id, e.target.value)}
                           >
                             <MenuItem value="">Select Remark</MenuItem>
-                            {remarkTemplates.map((template) => (
-                              <MenuItem key={template.id} value={template.name}>{template.name}</MenuItem>
+                            {withCurrentRemark(remarkOptionsFromTemplates(remarkTemplates), order.remark).map((template) => (
+                              <MenuItem key={template._id} value={template.name}>{template.name}</MenuItem>
                             ))}
                             <MenuItem value="__manage_templates__" sx={{ borderTop: '1px solid', borderColor: 'divider' }}>
                               Manage Templates
                             </MenuItem>
                           </Select>
+                          <RemarkUpdatedInfo by={order.remarkUpdatedBy} at={order.remarkUpdatedAt} />
                         </FormControl>
                       </TableCell>
                       <TableCell align="center">

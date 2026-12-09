@@ -124,9 +124,92 @@ export function findRemarkTemplateText(templates, remarkName) {
   return match?.text || '';
 }
 
+// Returns the product title for {title}. Dispute rows often store no title (or just the item ID),
+// so fall back to the live eBay listing title.
+export async function resolveItemTitle(template, row, itemId = row?.itemId) {
+  const stored = [row?.itemTitle, row?.productName, row?.rawData?.itemTitle, row?.rawData?.lineItems?.[0]?.title]
+    .map((value) => String(value || '').trim())
+    .find((value) => value && value.toLowerCase() !== 'item' && !/^\d+$/.test(value));
+  if (stored) return stored;
+
+  const sellerId = row?.seller?._id || row?.seller;
+  if (/\{\{item_title\}\}|\{title\}/i.test(template) && itemId && sellerId) {
+    try {
+      const { data } = await api.get(`/ebay/item-images/${itemId}?sellerId=${sellerId}&thumbnail=true`);
+      if (data?.title) return data.title;
+    } catch (error) {
+      console.error('Failed to fetch item title:', error);
+    }
+  }
+  return 'item';
+}
+
 export function remarkOptionsFromTemplates(templates) {
   return (templates || []).map((template, index) => ({
     _id: template.id || `remark-${index}`,
     name: template.name
   }));
+}
+
+// Keeps an order's saved remark selectable even if its template was deleted/renamed,
+// so deleting a template never blanks the remark on existing orders.
+export function withCurrentRemark(options, currentValue) {
+  const list = options || [];
+  const current = String(currentValue || '').trim();
+  if (!current || list.some((option) => option.name === current)) return list;
+  return [...list, { _id: `current-${current}`, name: current }];
+}
+
+// Fills the {{variables}} of a remark template from an order (same rules as the Fulfillment dashboard).
+export function fillRemarkTemplate(template, order, remarkValue) {
+  if (!template || !order) return template;
+  const buyerFullName = order.buyer?.buyerRegistrationAddress?.fullName || order.shippingFullName || 'Buyer';
+  const buyerFirstName = buyerFullName.split(' ')[0];
+  const itemTitle = order.lineItems?.[0]?.title || order.productName || `Item ${order.itemNumber || ''}`.trim() || 'item';
+  const trackingNumber = order.trackingNumber || '[tracking number]';
+  const shippingCarrier = order.shippingCarrier || 'the shipping carrier';
+  const hasBuyerNameToken = /\{\{\s*buyer_(first_)?name\s*\}\}|\{BUYER_NAME\}/i.test(template);
+
+  let text = template
+    .replace(/\{\{buyer_first_name\}\}/g, buyerFirstName)
+    .replace(/\{\{buyer_name\}\}/gi, buyerFirstName)
+    .replace(/\{BUYER_NAME\}/g, buyerFirstName)
+    .replace(/\{\{item_title\}\}|\{title\}/gi, itemTitle)
+    .replace(/\{\{tracking_number\}\}/g, trackingNumber)
+    .replace(/\{\{shipping_carrier\}\}/g, shippingCarrier);
+
+  if (!hasBuyerNameToken) {
+    text = text.replace(
+      /^(\s*["'“”‘’]?\s*)(hi|hello|hey)([!,.:;]?)(\s*)/i,
+      (match, prefix, greeting, punctuation, spaceAfter) =>
+        `${prefix}${greeting} ${buyerFirstName}${punctuation || ','}${spaceAfter || ' '}`
+    );
+  }
+
+  // "Shipped" only: add the expected delivery date (arriving date + 1 day)
+  return addShippedDeliveryDate(text, remarkValue, order);
+}
+
+// "Shipped" only: add the expected delivery date (arriving date + 1 day) to the message.
+export function addShippedDeliveryDate(text, remarkValue, order) {
+  if (!text || String(remarkValue || '').trim().toLowerCase() !== 'shipped') return text;
+  const raw = String(order?.arrivingDate || '').trim();
+  let y;
+  let m;
+  let d;
+  let match = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) {
+    [, y, m, d] = match;
+  } else if ((match = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/))) {
+    [, d, m, y] = match;
+  } else {
+    return text;
+  }
+  const date = new Date(Date.UTC(Number(y), Number(m) - 1, Number(d) + 1));
+  if (Number.isNaN(date.getTime())) return text;
+  const formatted = date.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+  return text.replace(
+    /Your order has been shipped\./i,
+    `Your order has been shipped and expected to be delivered by ${formatted}.`
+  );
 }

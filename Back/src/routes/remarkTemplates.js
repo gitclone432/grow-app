@@ -87,31 +87,19 @@ function toFrontendTemplate(template) {
   };
 }
 
+// Seed defaults only on a brand-new database (no templates ever created, active or not).
+// Never re-add defaults by name: that resurrected templates users had deliberately deleted.
 async function ensureDefaultTemplatesPresent() {
-  const existingTemplates = await RemarkTemplate.find({ isActive: true })
-    .select('name sortOrder')
-    .sort({ sortOrder: 1, createdAt: 1 })
-    .lean();
+  const total = await RemarkTemplate.estimatedDocumentCount();
+  if (total > 0) return;
 
-  const existingNames = new Set(existingTemplates.map((template) => String(template.name || '').trim().toLowerCase()));
-  const nextSortOrder = existingTemplates.reduce(
-    (maxSortOrder, template) => Math.max(maxSortOrder, Number.isFinite(template.sortOrder) ? template.sortOrder : -1),
-    -1
+  await RemarkTemplate.insertMany(
+    DEFAULT_REMARK_TEMPLATES.map((template, index) => ({
+      ...template,
+      isActive: true,
+      sortOrder: index
+    }))
   );
-
-  const missingDefaults = DEFAULT_REMARK_TEMPLATES.filter(
-    (template) => !existingNames.has(template.name.trim().toLowerCase())
-  );
-
-  if (missingDefaults.length === 0) return;
-
-  const toInsert = missingDefaults.map((template, index) => ({
-    ...template,
-    isActive: true,
-    sortOrder: nextSortOrder + index + 1
-  }));
-
-  await RemarkTemplate.insertMany(toInsert);
 }
 
 router.get('/', requireAuth, async (req, res) => {

@@ -64,6 +64,10 @@ const OrderSchema = new mongoose.Schema(
       default: 'open'
     }, // Manual status for worksheet tracking
     refunds: Array, // Array of refund objects from paymentSummary.refunds (for display only)
+    // Refund list types ('return' / 'inr') a user removed this order from, so auto-assign won't re-add it.
+    refundAutoDismissed: { type: [String], default: undefined },
+    // When the Refunds sync last tried to re-fetch this order from eBay.
+    refundSyncCheckedAt: { type: Date },
     // Earnings: PAID from components (AU: totalDueSellerUSD − adFee);
     // FULLY_REFUNDED → $-0.40;
     // PARTIALLY_REFUNDED → preRefundEarnings − netRefund + adFeeCredit
@@ -111,6 +115,13 @@ const OrderSchema = new mongoose.Schema(
       type: String,
       default: null
     },
+    // Audit: who last changed `remark` and when (stored UTC; shown in IST on the UI)
+    remarkUpdatedBy: { type: String, default: null },
+    remarkUpdatedAt: { type: Date, default: null },
+    issueReason: { type: String, default: null },
+    // Audit: who last changed `issueReason` (Reason (Issue)) and when (stored UTC; shown in IST on the UI)
+    issueReasonUpdatedBy: { type: String, default: null },
+    issueReasonUpdatedAt: { type: Date, default: null },
     allOrdersUsdRemark: {
       type: String,
       default: ''

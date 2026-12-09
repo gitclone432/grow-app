@@ -24,6 +24,7 @@ import {
   FormControlLabel,
   InputLabel,
   Select,
+  Menu,
   MenuItem,
   Popover,
   Dialog,
@@ -56,10 +57,12 @@ import ChatModal from '../../components/ChatModal';
 import SectionCard from '../../components/SectionCard.jsx';
 import { tableContainerSx, tableHeaderCellSx, tableBodyRowSx, yellowOutlinedButtonSx, yellowFilledButtonSx } from '../../theme/tableStyles.js';
 import RemarkTemplateManagerModal from '../../components/RemarkTemplateManagerModal';
+import RemarkUpdatedInfo, { remarkAuditFrom } from '../../components/RemarkUpdatedInfo';
 import {
   findRemarkTemplateText,
   loadRemarkTemplates,
   remarkOptionsFromTemplates,
+  withCurrentRemark,
   saveRemarkTemplates
 } from '../../constants/remarkTemplates';
 import AwaitingShipmentSkeleton from '../../components/skeletons/AwaitingShipmentSkeleton';
@@ -295,7 +298,11 @@ function ManualTrackingCell({ order, onSaved, onCopy, onNotify }) {
           shippingCarrier: carrier
         });
 
-        if (data?.success) {
+        if (data?.success && data?.alreadyShipped) {
+          onSaved(data.trackingNumber || value.trim());
+          handleClose();
+          onNotify?.('warning', data.message || 'Order was already shipped on eBay');
+        } else if (data?.success) {
           onSaved(value.trim());
           handleClose();
           onNotify?.('success', `✅ Tracking uploaded via ${carrier}!`);
@@ -608,6 +615,31 @@ export default function AwaitingShipmentPage() {
   const [bulkTrackingUploading, setBulkTrackingUploading] = useState(false);
   const [trackingUploadErrors, setTrackingUploadErrors] = useState({}); // { [orderId]: message }
 
+  // Add-to-Refunds menu (same feature permission as All Orders)
+  const [refundMenu, setRefundMenu] = useState({ anchorEl: null, order: null });
+  const [canAddRefund, setCanAddRefund] = useState(false);
+
+  useEffect(() => {
+    api.get('/feature-permissions/refunds.addFromFulfillment/check')
+      .then(({ data }) => setCanAddRefund(Boolean(data?.allowed)))
+      .catch(() => setCanAddRefund(false));
+  }, []);
+
+  const handleAddToRefund = async (type) => {
+    const order = refundMenu.order;
+    setRefundMenu({ anchorEl: null, order: null });
+    if (!order) return;
+    const label = type === 'inr' ? 'INR' : 'Return';
+    try {
+      const { data } = await api.post('/refunds', { orderId: order._id, type });
+      showSnack(data.created ? 'success' : 'info', data.created
+        ? `Order ${order.orderId} added to Refunds (${label})`
+        : `Order ${order.orderId} is already in Refunds (${label})`);
+    } catch (err) {
+      showSnack('error', err?.response?.data?.error || 'Failed to add order to Refunds');
+    }
+  };
+
   const formatCurrency = (value) => {
     if (value === null || value === undefined || value === '') return '-';
     const num = Number(value);
@@ -816,12 +848,15 @@ export default function AwaitingShipmentPage() {
       let successCount = 0;
       let failedCount = 0;
       let duplicateCount = 0;
+      let alreadyShippedCount = 0;
       const nextTrackingErrors = {};
 
       results.forEach((result, index) => {
         const { order, trackingIdValue } = readyOrders[index];
         if (result.status === 'fulfilled' && result.value?.data?.success) {
-          nextUploadedTracking.set(order._id, trackingIdValue);
+          const data = result.value.data;
+          nextUploadedTracking.set(order._id, (data.alreadyShipped && data.trackingNumber) || trackingIdValue);
+          if (data.alreadyShipped) alreadyShippedCount += 1;
           successCount += 1;
         } else {
           failedCount += 1;
@@ -860,7 +895,8 @@ export default function AwaitingShipmentPage() {
 
       if (successCount > 0 && failedCount === 0) {
         const skippedSuffix = skippedCount > 0 ? `, ${skippedCount} skipped` : '';
-        showSnack('success', `Tracking uploaded to eBay for ${successCount} row(s)${skippedSuffix}`);
+        const alreadySuffix = alreadyShippedCount > 0 ? ` (${alreadyShippedCount} already shipped on eBay, synced existing tracking)` : '';
+        showSnack(alreadyShippedCount > 0 ? 'warning' : 'success', `Tracking uploaded to eBay for ${successCount} row(s)${alreadySuffix}${skippedSuffix}`);
         return;
       }
 
@@ -1006,6 +1042,7 @@ export default function AwaitingShipmentPage() {
     return template
       .replace(/\{\{buyer_first_name\}\}/g, buyerFirstName)
       .replace(/\{\{buyer_name\}\}/g, buyerFullName)
+      .replace(/\{\{item_title\}\}|\{title\}/gi, order?.lineItems?.[0]?.title || order?.productName || 'item')
       .replace(/\{\{order_id\}\}/g, order?.orderId || '');
   };
 
@@ -1043,8 +1080,8 @@ export default function AwaitingShipmentPage() {
       const normalizedRemark = remarkValue && String(remarkValue).trim().toLowerCase() !== 'select'
         ? String(remarkValue).trim()
         : null;
-      await api.patch(`/ebay/orders/${orderId}/manual-fields`, { remark: normalizedRemark });
-      setOrders(prev => prev.map(o => (o._id === orderId ? { ...o, remark: normalizedRemark } : o)));
+      const { data } = await api.patch(`/ebay/orders/${orderId}/manual-fields`, { remark: normalizedRemark });
+      setOrders(prev => prev.map(o => (o._id === orderId ? { ...o, remark: normalizedRemark, ...remarkAuditFrom(data?.order) } : o)));
       return true;
     } catch (err) {
       showSnack('error', err?.response?.data?.error || 'Failed to update remark');
@@ -1644,13 +1681,14 @@ export default function AwaitingShipmentPage() {
               onChange={(e) => handleRemarkUpdate(order._id, e.target.value)}
             >
               <MenuItem value="">Select Remark</MenuItem>
-              {remarkTemplates.map((template) => (
-                <MenuItem key={template.id} value={template.name}>{template.name}</MenuItem>
+              {withCurrentRemark(remarkOptionsFromTemplates(remarkTemplates), order.remark).map((template) => (
+                <MenuItem key={template._id} value={template.name}>{template.name}</MenuItem>
               ))}
               <MenuItem value="__manage_templates__" sx={{ borderTop: '1px solid', borderColor: 'divider' }}>
                 Manage Templates
               </MenuItem>
             </Select>
+            <RemarkUpdatedInfo by={order.remarkUpdatedBy} at={order.remarkUpdatedAt} />
           </FormControl>
         );
       case 'subtotal': return formatCurrency(order.subtotalUSD);
@@ -2047,6 +2085,11 @@ export default function AwaitingShipmentPage() {
                         </TableCell>
                       );
                     })}
+                    {canAddRefund && (
+                      <TableCell sx={{ ...tableHeaderCellSx, position: 'sticky', top: 0, zIndex: 100, textAlign: 'center' }}>
+                        Refund
+                      </TableCell>
+                    )}
                   </TableRow>
                 </TableHead>
                 <TableBody>
@@ -2079,6 +2122,19 @@ export default function AwaitingShipmentPage() {
                           {renderCell(order, col.id)}
                         </TableCell>
                       ))}
+                      {canAddRefund && (
+                        <TableCell sx={{ textAlign: 'center' }}>
+                          <Button
+                            size="small"
+                            variant="outlined"
+                            endIcon={<ExpandMoreIcon />}
+                            onClick={(e) => setRefundMenu({ anchorEl: e.currentTarget, order })}
+                            sx={{ fontSize: '0.7rem', py: 0.25, whiteSpace: 'nowrap' }}
+                          >
+                            Refund
+                          </Button>
+                        </TableCell>
+                      )}
                     </TableRow>
                   ))}
                 </TableBody>
@@ -2110,6 +2166,15 @@ export default function AwaitingShipmentPage() {
             </SectionCard>
           </>
         )}
+
+        <Menu
+          anchorEl={refundMenu.anchorEl}
+          open={Boolean(refundMenu.anchorEl)}
+          onClose={() => setRefundMenu({ anchorEl: null, order: null })}
+        >
+          <MenuItem onClick={() => handleAddToRefund('return')}>Return</MenuItem>
+          <MenuItem onClick={() => handleAddToRefund('inr')}>INR</MenuItem>
+        </Menu>
 
         <Snackbar open={snack.open} anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}>
           <Alert severity={snack.severity} sx={{ width: '100%' }}>

@@ -56,13 +56,21 @@ import ChatModal from '../../components/ChatModal';
 import ColumnSelector from '../../components/ColumnSelector';
 import { sellerDisplayName, sortSellersByName } from '../../lib/sellersSort.js';
 import RemarkTemplateManagerModal from '../../components/RemarkTemplateManagerModal';
+import RemarkUpdatedInfo, { remarkAuditFrom, issueReasonAuditFrom } from '../../components/RemarkUpdatedInfo';
 import {
-  findRemarkTemplateText,
+  findRemarkTemplateText, resolveItemTitle, 
   loadRemarkTemplates,
   remarkOptionsFromTemplates,
+  withCurrentRemark,
   saveRemarkTemplates
 } from '../../constants/remarkTemplates';
 import { yellowFilledButtonSx, yellowOutlinedButtonSx } from '../../theme/tableStyles.js';
+import ResolutionOptionsModal from '../../components/ResolutionOptionsModal';
+import {
+  ISSUE_REASON_OPTIONS_ENDPOINT,
+  loadIssueReasonOptions,
+  withCurrentIssueReason
+} from '../../constants/issueReasons';
 
 /**
  * AutoSaveSelect component for remark dropdown
@@ -666,6 +674,35 @@ export default function CancellationSearchPage({
   const [rejectDialog, setRejectDialog] = useState({ open: false, row: null });
   const [savingRemarks, setSavingRemarks] = useState({}); // { cancelId: boolean }
   const [remarkTemplates, setRemarkTemplates] = useState([]);
+  const [issueReasonOptions, setIssueReasonOptions] = useState([]);
+  const [manageIssueReasonsOpen, setManageIssueReasonsOpen] = useState(false);
+
+  const reloadIssueReasonOptions = useCallback(async () => {
+    setIssueReasonOptions(await loadIssueReasonOptions());
+  }, []);
+
+  useEffect(() => {
+    reloadIssueReasonOptions();
+  }, [reloadIssueReasonOptions]);
+
+  const updateIssueReason = async (row, value) => {
+    if (!row.orderDbId) {
+      setSnackbar({ open: true, severity: 'error', message: 'Order not found for this cancellation' });
+      return;
+    }
+    try {
+      const { data } = await api.patch(`/ebay/orders/${row.orderDbId}/manual-fields`, { issueReason: value || null });
+      setRows((prev) => prev.map((r) => (
+        r.cancelId === row.cancelId ? { ...r, issueReason: value || '', ...issueReasonAuditFrom(data?.order) } : r
+      )));
+    } catch (err) {
+      setSnackbar({
+        open: true,
+        severity: 'error',
+        message: 'Failed to save reason: ' + (err.response?.data?.error || err.message)
+      });
+    }
+  };
   const [manageRemarkTemplatesOpen, setManageRemarkTemplatesOpen] = useState(false);
   const [remarkConfirmOpen, setRemarkConfirmOpen] = useState(false);
   const [pendingRemarkUpdate, setPendingRemarkUpdate] = useState(null);
@@ -727,6 +764,7 @@ export default function CancellationSearchPage({
     { id: 'requestDate', label: 'Request Date' },
     { id: 'sellerDue', label: 'Seller Response Due' },
     { id: 'remark', label: 'Remark' },
+    { id: 'issueReason', label: 'Reason(Issue)' },
     { id: 'notes', label: 'Notes' },
     { id: 'worksheetStatus', label: 'Worksheet Status' },
     { id: 'action', label: 'Action' },
@@ -860,6 +898,7 @@ export default function CancellationSearchPage({
       'Request Date': (r) => formatDate(r.cancelRequestDate, r.purchaseMarketplaceId),
       'Seller Response Due': (r) => formatDate(r.sellerResponseDueDate, r.purchaseMarketplaceId),
       Remark: 'remark',
+      'Reason(Issue)': (r) => r.issueReason || '',
     });
   }
 
@@ -1235,19 +1274,18 @@ export default function CancellationSearchPage({
     }
   }
 
-  const replaceTemplateVariables = (template, row) => {
+  const replaceTemplateVariables = (template, row, itemTitle) => {
     if (!template || !row) return template;
     const buyerFirstName = (row.buyerLoginName || 'Buyer').split(' ')[0];
-    const itemTitle = row.itemTitle || row.productName || 'item';
-    
+
     return template
       .replace(/\{\{buyer_first_name\}\}/g, buyerFirstName)
       .replace(/\{\{buyer_name\}\}/gi, buyerFirstName)
       .replace(/\{BUYER_NAME\}/g, buyerFirstName)
-      .replace(/\{\{item_title\}\}/g, itemTitle);
+      .replace(/\{\{item_title\}\}|\{title\}/gi, itemTitle);
   };
 
-  const handleRemarkUpdate = (cancelId, remarkValue) => {
+  const handleRemarkUpdate = async (cancelId, remarkValue) => {
     if (remarkValue === '__manage_templates__') {
       setManageRemarkTemplatesOpen(true);
       return;
@@ -1262,7 +1300,8 @@ export default function CancellationSearchPage({
     if (hasTemplate) {
       // Get the template text and pre-fill the editable message
       const templateText = findRemarkTemplateText(remarkTemplates, remarkValue);
-      const replacedText = replaceTemplateVariables(templateText, cancellation);
+      const itemTitle = await resolveItemTitle(templateText, cancellation);
+      const replacedText = replaceTemplateVariables(templateText, cancellation, itemTitle);
       setPendingRemarkUpdate({ cancelId, remarkValue, cancellation });
       setEditableRemarkMessage(replacedText);
       setRemarkAttachments([]);
@@ -1297,7 +1336,7 @@ export default function CancellationSearchPage({
       // Update local state with the returned remark value
       setRows(prevRows =>
         prevRows.map(row =>
-          row.cancelId === cancelId ? { ...row, remark: data.order.remark } : row
+          row.cancelId === cancelId ? { ...row, remark: data.order.remark, ...remarkAuditFrom(data?.order) } : row
         )
       );
 
@@ -1802,6 +1841,7 @@ export default function CancellationSearchPage({
                 )}
                 {visibleColumns.includes('sellerDue') && <TableCell sx={headerSx}>Seller Response Due</TableCell>}
                 {visibleColumns.includes('remark') && <TableCell sx={headerSx}>Remark</TableCell>}
+                {visibleColumns.includes('issueReason') && <TableCell sx={headerSx}>Reason(Issue)</TableCell>}
                 {visibleColumns.includes('notes') && <TableCell sx={headerSx}>Notes</TableCell>}
                 {visibleColumns.includes('worksheetStatus') && <TableCell sx={headerSx}>Worksheet Status</TableCell>}
                 {visibleColumns.includes('action') && <TableCell sx={headerSx} align="center">Action</TableCell>}
@@ -1940,11 +1980,24 @@ export default function CancellationSearchPage({
                       <TableCell>
                         <AutoSaveSelect
                           value={row.remark || ''}
-                          options={remarkOptionsFromTemplates(remarkTemplates)}
+                          options={withCurrentRemark(remarkOptionsFromTemplates(remarkTemplates), row.remark)}
                           onSave={(val) => handleRemarkUpdate(row.cancelId, val)}
                           onManage={() => setManageRemarkTemplatesOpen(true)}
                           manageLabel="Manage Templates"
                         />
+                        <RemarkUpdatedInfo by={row.remarkUpdatedBy} at={row.remarkUpdatedAt} />
+                      </TableCell>
+                    )}
+                    {visibleColumns.includes('issueReason') && (
+                      <TableCell>
+                        <AutoSaveSelect
+                          value={row.issueReason || ''}
+                          options={withCurrentIssueReason(issueReasonOptions, row.issueReason)}
+                          onSave={(val) => updateIssueReason(row, val)}
+                          onManage={() => setManageIssueReasonsOpen(true)}
+                          manageLabel="Manage Reasons"
+                        />
+                        <RemarkUpdatedInfo label="Reason" by={row.issueReasonUpdatedBy} at={row.issueReasonUpdatedAt} />
                       </TableCell>
                     )}
                     {visibleColumns.includes('notes') && (
@@ -2171,6 +2224,14 @@ export default function CancellationSearchPage({
       </Dialog>
 
       {/* Manage remark templates modal */}
+      <ResolutionOptionsModal
+        open={manageIssueReasonsOpen}
+        onClose={() => setManageIssueReasonsOpen(false)}
+        options={issueReasonOptions}
+        onReload={reloadIssueReasonOptions}
+        endpoint={ISSUE_REASON_OPTIONS_ENDPOINT}
+        title="Manage Reasons"
+      />
       <RemarkTemplateManagerModal
         open={manageRemarkTemplatesOpen}
         onClose={() => setManageRemarkTemplatesOpen(false)}

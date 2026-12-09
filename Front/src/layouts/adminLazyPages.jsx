@@ -78,6 +78,7 @@ export const SellerFundsPage = lazy(() => import('../pages/admin/SellerFundsPage
 export const TransactionSummaryPage = lazy(() => import('../pages/admin/TransactionSummaryPage.jsx'));
 export const FinancesTransactionsPage = lazy(() => import('../pages/admin/FinancesTransactionsPage.jsx'));
 export const FinancesPayoutGroupsPage = lazy(() => import('../pages/admin/FinancesPayoutGroupsPage.jsx'));
+export const AdCampaignsPage = lazy(() => import('../pages/admin/AdCampaignsPage.jsx'));
 export const AdsAndMarketingPage = lazy(() => import('../pages/admin/AdsAndMarketingPage.jsx'));
 export const MarketingCampaignsPage = lazy(() => import('../pages/admin/MarketingCampaignsPage.jsx'));
 export const MarketingPromotionsPage = lazy(() => import('../pages/admin/MarketingPromotionsPage.jsx'));
@@ -104,13 +105,16 @@ export const GmailTesterPage = lazy(() => import('../pages/admin/GmailTesterPage
 export const AuthenticatorPage = lazy(() => import('../pages/admin/AuthenticatorPage.jsx'));
 export const EtsyDashboardPage = lazy(() => import('../pages/admin/etsy/EtsyDashboardPage.jsx'));
 export const EtsyProductsPage = lazy(() => import('../pages/admin/etsy/EtsyProductsPage.jsx'));
+export const EtsyProductSheetPage = lazy(() => import('../pages/admin/etsy/EtsyProductSheetPage.jsx'));
 export const EtsyOrderFulfilmentPage = lazy(() => import('../pages/admin/etsy/EtsyOrderFulfilmentPage.jsx'));
 export const EtsyTrackingPage = lazy(() => import('../pages/admin/etsy/EtsyTrackingPage.jsx'));
 export const EtsyOrderAnalyticsPage = lazy(() => import('../pages/admin/etsy/EtsyOrderAnalyticsPage.jsx'));
 export const EtsyDailyOrdersPage = lazy(() => import('../pages/admin/etsy/EtsyDailyOrdersPage.jsx'));
 export const EtsyProfitSheetPage = lazy(() => import('../pages/admin/etsy/EtsyProfitSheetPage.jsx'));
+export const EtsyReturnLabelsPage = lazy(() => import('../pages/admin/etsy/EtsyReturnLabelsPage.jsx'));
 export const AmazonPiSourceColumnsPage = lazy(() => import('../pages/admin/AmazonPiSourceColumnsPage.jsx'));
 export const AffiliateOrdersPage = lazy(() => import('../pages/admin/AffiliateOrdersPage.jsx'));
+export const RefundsPage = lazy(() => import('../pages/admin/RefundsPage.jsx'));
 export const IdeasPage = lazy(() => import('../pages/IdeasPage.jsx'));
 export const OrderAnalyticsPage = lazy(() => import('../pages/admin/OrderAnalyticsPage.jsx'));
 export const MicroOrdersPage = lazy(() => import('../pages/admin/MicroOrdersPage.jsx'));

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -31,8 +31,10 @@ import api from '../lib/api';
 import {
   findRemarkTemplateText,
   loadRemarkTemplates,
-  remarkOptionsFromTemplates
+  remarkOptionsFromTemplates,
+  withCurrentRemark
 } from '../constants/remarkTemplates';
+import { loadIssueReasonOptions, withCurrentIssueReason } from '../constants/issueReasons';
 
 const formatDate = (dateStr) => {
   if (!dateStr) return '-';
@@ -144,7 +146,7 @@ const replaceTemplateVariables = (template, order) => {
     .replace(/\{\{buyer_first_name\}\}/g, buyerFirstName)
     .replace(/\{\{buyer_name\}\}/gi, buyerFirstName)
     .replace(/\{BUYER_NAME\}/g, buyerFirstName)
-    .replace(/\{\{item_title\}\}/g, itemTitle)
+    .replace(/\{\{item_title\}\}|\{title\}/gi, itemTitle)
     .replace(/\{\{tracking_number\}\}/g, trackingNumber)
     .replace(/\{\{shipping_carrier\}\}/g, shippingCarrier);
 
@@ -402,6 +404,7 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
   });
   const [amazonAccounts, setAmazonAccounts] = useState([]);
   const [remarkOptions, setRemarkOptions] = useState([]);
+  const [issueReasonOptions, setIssueReasonOptions] = useState([]);
   const [savingField, setSavingField] = useState('');
   const [saveError, setSaveError] = useState('');
   const [savedField, setSavedField] = useState('');
@@ -411,8 +414,15 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
   // Track which fields have been modified (dirty fields) for batch saving on remark update
   const [dirtyFields, setDirtyFields] = useState(new Set());
 
+  // Set while saving Reason (Issue) on its own, so unsaved edits in other fields survive the order refresh
+  const keepEditsRef = useRef(false);
+
   useEffect(() => {
     if (!order) return;
+    if (keepEditsRef.current) {
+      keepEditsRef.current = false;
+      return;
+    }
     setValues({
       amazonAccount: order.amazonAccount || '',
       arrivingDate: formatDateInputValue(order.arrivingDate),
@@ -461,6 +471,17 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
     };
   }, []);
 
+  useEffect(() => {
+    if (!editable) return undefined;
+    let mounted = true;
+    loadIssueReasonOptions().then((options) => {
+      if (mounted) setIssueReasonOptions(options);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [editable]);
+
   const normalizeValue = (field, value) => {
     if (field === 'beforeTax' || field === 'estimatedTax') return parseCurrencyInput(value);
     if (field === 'arrivingDate') return value || null;
@@ -472,7 +493,7 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
   };
 
   // Batch save all dirty fields when remark is updated
-  const batchSaveAllFields = async (remarkValue) => {
+  const batchSaveAllFields = async (remarkValue, issueReason) => {
     if (!editable) return false;
 
     if (!orderMongoId) {
@@ -496,6 +517,11 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
         hasChanges = true;
       }
     });
+
+    if (issueReason !== undefined && issueReason !== (order.issueReason || '')) {
+      payload.issueReason = issueReason || null;
+      hasChanges = true;
+    }
 
     if (!hasChanges && remarkValue === (order.remark || '')) {
       // No changes to save
@@ -574,7 +600,31 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
     }
   };
 
-  const sendAutoMessageForRemark = async (remarkValue) => {
+  // Reason (Issue) saves as soon as it is picked; it does not wait for a Remark update
+  const saveIssueReason = async (nextValue) => {
+    if (!editable) return;
+    if (!orderMongoId) {
+      setSaveError('Order id missing. Cannot save.');
+      return;
+    }
+
+    setSavingField('issueReason');
+    setSaveError('');
+    setSavedField('');
+    try {
+      const payload = { issueReason: nextValue || null };
+      const { data } = await api.patch(`/ebay/orders/${orderMongoId}/manual-fields`, payload);
+      keepEditsRef.current = true;
+      onOrderUpdate(data?.order || { ...order, ...payload });
+      setSavedField('issueReason');
+    } catch (err) {
+      setSaveError(err.response?.data?.error || err.message || 'Failed to update Reason (Issue)');
+    } finally {
+      setSavingField('');
+    }
+  };
+
+  const sendAutoMessageForRemark = async(remarkValue) => {
     const template = findRemarkTemplateText(remarkTemplates, remarkValue);
     if (!template) return false;
 
@@ -593,7 +643,7 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
     handleLocalChange('remark', remarkValue);
     const template = findRemarkTemplateText(remarkTemplates, remarkValue);
     if (template) {
-      setPendingRemarkUpdate({ remarkValue, order });
+      setPendingRemarkUpdate({ remarkValue, order, issueReason: order.issueReason || '' });
       return;
     }
     // Trigger batch save of all fields when remark is updated
@@ -603,7 +653,7 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
   const handleSkipRemarkMessage = async () => {
     if (!pendingRemarkUpdate) return;
     // Trigger batch save with the remark value
-    const saved = await batchSaveAllFields(pendingRemarkUpdate.remarkValue);
+    const saved = await batchSaveAllFields(pendingRemarkUpdate.remarkValue, pendingRemarkUpdate.issueReason);
     if (saved) setPendingRemarkUpdate(null);
   };
 
@@ -612,7 +662,7 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
     setSendingRemarkMessage(true);
     try {
       // Trigger batch save with the remark value
-      const saved = await batchSaveAllFields(pendingRemarkUpdate.remarkValue);
+      const saved = await batchSaveAllFields(pendingRemarkUpdate.remarkValue, pendingRemarkUpdate.issueReason);
       if (!saved) return;
       await sendAutoMessageForRemark(pendingRemarkUpdate.remarkValue);
       setPendingRemarkUpdate(null);
@@ -722,8 +772,25 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
             sx={fieldSx}
           >
             <MenuItem value="">- Select -</MenuItem>
-            {remarkOptions.map((option) => (
+            {withCurrentRemark(remarkOptions, order?.remark).map((option) => (
               <MenuItem key={option._id || option.name} value={option.name}>
+                {option.name}
+              </MenuItem>
+            ))}
+          </TextField>
+          <TextField
+            select
+            label="Reason (Issue)"
+            value={order?.issueReason || ''}
+            onChange={(event) => saveIssueReason(event.target.value)}
+            size="small"
+            fullWidth
+            disabled={!editable || savingField !== ''}
+            sx={{ ...fieldSx, gridColumn: '1 / -1' }}
+          >
+            <MenuItem value="">- Select -</MenuItem>
+            {withCurrentIssueReason(issueReasonOptions, order?.issueReason).map((option) => (
+              <MenuItem key={option._id} value={option.name}>
                 {option.name}
               </MenuItem>
             ))}
@@ -792,6 +859,25 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
             <Alert severity="info" icon={<InfoIcon />}>
               You're updating the remark to <strong>"{pendingRemarkUpdate?.remarkValue}"</strong>
             </Alert>
+            <TextField
+              select
+              label="Reason (Issue)"
+              size="small"
+              value={pendingRemarkUpdate?.issueReason || ''}
+              onChange={(event) => {
+                const issueReason = event.target.value;
+                setPendingRemarkUpdate((prev) => (prev ? { ...prev, issueReason } : prev));
+              }}
+              disabled={sendingRemarkMessage}
+              sx={{ maxWidth: 320 }}
+            >
+              <MenuItem value="">- Select -</MenuItem>
+              {withCurrentIssueReason(issueReasonOptions, pendingRemarkUpdate?.issueReason).map((option) => (
+                <MenuItem key={option._id} value={option.name}>
+                  {option.name}
+                </MenuItem>
+              ))}
+            </TextField>
             <Box>
               <Typography variant="body2" color="text.secondary" gutterBottom>
                 Would you like to automatically send this message to the buyer?

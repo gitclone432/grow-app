@@ -3,7 +3,7 @@ import { calculateOrderAmazonFinancials } from './exchangeRateUtils.js';
 
 export const MANUAL_FULFILLMENT_ALLOWED_FIELDS = [
   'amazonAccount', 'arrivingDate', 'beforeTax', 'estimatedTax', 'azOrderId',
-  'amazonRefund', 'cardName', 'resolution', 'remark', 'alreadyInUse', 'remarkMessageSent',
+  'amazonRefund', 'cardName', 'resolution', 'remark', 'issueReason', 'alreadyInUse', 'remarkMessageSent',
   'fulfillmentNotes', 'trackingNumber', 'manualTrackingNumber',
 ];
 
@@ -79,6 +79,11 @@ export function buildManualFieldUpdateData(updates = {}) {
       return;
     }
 
+    if (key === 'issueReason') {
+      updateData[key] = String(updates[key] ?? '').trim() || null;
+      return;
+    }
+
     updateData[key] = updates[key];
   });
 
@@ -99,7 +104,7 @@ export function mergeFulfillmentUpdates(order, incoming = {}, { fillEmptyOnly = 
   return merged;
 }
 
-export async function applyManualFieldUpdatesToOrder(order, updates = {}) {
+export async function applyManualFieldUpdatesToOrder(order, updates = {}, { updatedBy = null } = {}) {
   const updateData = buildManualFieldUpdateData(updates);
   if (!Object.keys(updateData).length) {
     return { changed: false, order, recalculated: false };
@@ -107,10 +112,28 @@ export async function applyManualFieldUpdatesToOrder(order, updates = {}) {
 
   const previousAmazonAccount = order.amazonAccount;
   const previousAmazonAccountAssignmentSource = order.amazonAccountAssignmentSource;
+  const previousRemark = order.remark ?? null;
+  const previousIssueReason = order.issueReason ?? null;
 
   Object.keys(updateData).forEach((key) => {
     order[key] = updateData[key];
   });
+
+  if (
+    Object.prototype.hasOwnProperty.call(updateData, 'remark') &&
+    (updateData.remark ?? null) !== previousRemark
+  ) {
+    order.remarkUpdatedBy = updatedBy || null;
+    order.remarkUpdatedAt = new Date();
+  }
+
+  if (
+    Object.prototype.hasOwnProperty.call(updateData, 'issueReason') &&
+    (updateData.issueReason ?? null) !== previousIssueReason
+  ) {
+    order.issueReasonUpdatedBy = updatedBy || null;
+    order.issueReasonUpdatedAt = new Date();
+  }
 
   if (Object.prototype.hasOwnProperty.call(updateData, 'amazonAccount')) {
     if (updateData.amazonAccount) {
@@ -224,7 +247,7 @@ export async function importFulfillmentRows(rows = [], { fillEmptyOnly = true } 
         continue;
       }
 
-      const result = await applyManualFieldUpdatesToOrder(order, merged);
+      const result = await applyManualFieldUpdatesToOrder(order, merged, { updatedBy: 'CSV Import' });
       if (result.changed) {
         summary.updated += 1;
       } else {

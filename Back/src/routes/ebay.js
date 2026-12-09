@@ -14,6 +14,12 @@ import Seller from '../models/Seller.js';
 import BankAccount from '../models/BankAccount.js';
 import PayoneerFeedCache from '../models/PayoneerFeedCache.js';
 import FinancesPayoutGroupsCache from '../models/FinancesPayoutGroupsCache.js';
+import {
+  getSyncCoverage,
+  queryStoredTransactions,
+  saveStoreSync,
+  saveStoreSyncError,
+} from '../lib/financesTransactionStore.js';
 import SellerFundsSummaryCache from '../models/SellerFundsSummaryCache.js';
 import { sellerMatchesBankSellersField } from '../utils/bankAccountSellerMatch.js';
 import { applyActiveSellerScope } from '../utils/activeSellerScope.js';
@@ -159,15 +165,18 @@ async function enrichINRRowsWithOrderNotesAndRemark(rows = []) {
         { orderId: { $in: orderIds } },
         { legacyOrderId: { $in: orderIds } }
       ]},
-      { orderId: 1, legacyOrderId: 1, notes: 1, fulfillmentNotes: 1, remark: 1, dateSold: 1 }
+      { orderId: 1, legacyOrderId: 1, notes: 1, fulfillmentNotes: 1, remark: 1, remarkUpdatedBy: 1, remarkUpdatedAt: 1, dateSold: 1 }
     )
       .lean();
 
     const orderDataByOrderId = new Map();
     orders.forEach((order) => {
       const orderNotesAndRemark = {
-        fulfillmentNotes: order.fulfillmentNotes || order.notes || '',
+        // Only the order's Fulfillment Notes — no fallback to `notes` (that is the Awaiting Shipment Tracking ID field).
+        fulfillmentNotes: order.fulfillmentNotes || '',
         remark: order.remark || '',
+        remarkUpdatedBy: order.remarkUpdatedBy || null,
+        remarkUpdatedAt: order.remarkUpdatedAt || null,
         dateSold: order.dateSold || null,
       };
       // Map by orderId
@@ -188,8 +197,10 @@ async function enrichINRRowsWithOrderNotesAndRemark(rows = []) {
         ...row,
         // Prioritize Order fulfillment data (from fulfillment dashboard) over Case/CaseManagement/PaymentDispute data
         // This ensures notes and remark are consistent and come from the authoritative source
-        fulfillmentNotes: orderData.fulfillmentNotes || row.fulfillmentNotes,
+        fulfillmentNotes: orderData.fulfillmentNotes,
         remark: orderData.remark || row.remark,
+        remarkUpdatedBy: orderData.remarkUpdatedBy,
+        remarkUpdatedAt: orderData.remarkUpdatedAt,
         dateSold: row.dateSold || orderData.dateSold,
       };
     });
@@ -4266,7 +4277,7 @@ async function loadItemImageMap(orders) {
 
 // Get stored orders from database with pagination support
 router.get('/stored-orders', async (req, res) => {
-  const { sellerId, page = 1, limit = 50, searchOrderId, searchAzOrderId, searchBuyerName, searchItemId, searchSku, searchMarketplace, paymentStatus, cancelStatus, issueType, caseCategory, caseStatus, startDate, endDate, awaitingShipment, hasFulfillmentNotes, amazonArriving, arrivalSort, sortBy, sortDir, amazonAccount, arrivalStartDate, arrivalEndDate, arrivalDateFrom, arrivalDateTo, productName, excludeClient, remark } = req.query;
+  const { sellerId, page = 1, limit = 50, searchOrderId, searchAzOrderId, searchBuyerName, searchItemId, searchSku, searchMarketplace, paymentStatus, cancelStatus, issueType, caseCategory, caseStatus, startDate, endDate, awaitingShipment, hasFulfillmentNotes, amazonArriving, arrivalSort, sortBy, sortDir, amazonAccount, arrivalStartDate, arrivalEndDate, arrivalDateFrom, arrivalDateTo, productName, excludeClient, remark, issueReason } = req.query;
 
   try {
     let query = {};
@@ -4375,7 +4386,18 @@ router.get('/stored-orders', async (req, res) => {
           query.$and = [noRemarkCondition, noManualTrackingCondition];
         }
       } else {
-        query.remark = remark;
+        // Case-insensitive exact match: "Not yet shipped" must also find "Not Yet Shipped"
+        query.remark = { $regex: new RegExp(`^\\s*${escapeRegexLiteral(String(remark).trim())}\\s*$`, 'i') };
+      }
+    }
+
+    // Reason (Issue) filter
+    if (issueReason && issueReason !== '') {
+      if (issueReason === '__NO_REASON__') {
+        if (!query.$and) query.$and = [];
+        query.$and.push({ $or: [{ issueReason: { $exists: false } }, { issueReason: null }, { issueReason: '' }] });
+      } else {
+        query.issueReason = issueReason;
       }
     }
 
@@ -6751,6 +6773,45 @@ router.post('/orders/:orderId/upload-tracking', async (req, res) => {
     const lineItemId = order.lineItems?.[0]?.lineItemId;
     if (!lineItemId) {
       return res.status(400).json({ error: 'Order missing line item ID' });
+    }
+
+    // PRE-CHECK: if eBay already has a tracking number on this order, never add a second
+    // shipment. Sync the existing number into our DB instead.
+    try {
+      const existingRes = await axios.get(
+        `https://api.ebay.com/sell/fulfillment/v1/order/${ebayOrderId}`,
+        {
+          headers: {
+            Authorization: `Bearer ${order.seller.ebayTokens.access_token}`,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+        }
+      );
+      const existingOrder = existingRes.data;
+      if (existingOrder?.fulfillmentHrefs?.length > 0) {
+        const existingTracking = await extractTrackingNumber(existingOrder.fulfillmentHrefs, order.seller.ebayTokens.access_token);
+        if (existingTracking) {
+          await persistTrackingUploadResult(order, {
+            trackingNumber: existingTracking,
+            verifiedOrder: existingOrder,
+          });
+          const isSame = String(existingTracking).trim() === trackingNumber.trim();
+          console.log(`[Upload Tracking] ⏭️ Order ${ebayOrderId} already has tracking ${existingTracking} on eBay; synced without uploading`);
+          return res.json({
+            success: true,
+            alreadyShipped: true,
+            trackingNumber: String(existingTracking).trim(),
+            message: isSame
+              ? `Tracking ${existingTracking} was already on eBay. Order synced as shipped.`
+              : `Already shipped on eBay with tracking ${existingTracking}. Did not upload ${trackingNumber.trim()}; synced the existing number instead.`,
+            order,
+          });
+        }
+      }
+    } catch (precheckErr) {
+      // Don't block uploads on a transient lookup failure; post-upload verification still applies.
+      console.warn(`[Upload Tracking] Pre-check of existing tracking failed for ${ebayOrderId}: ${precheckErr.message}`);
     }
 
     // Prepare the fulfillment payload
@@ -12010,6 +12071,11 @@ router.get('/stored-cancellations', requireAuth, requirePageAccess('Disputes'), 
           shipByDate: 1,
           purchaseMarketplaceId: 1,
           remark: 1,
+          remarkUpdatedBy: 1,
+          remarkUpdatedAt: 1,
+          issueReason: 1,
+          issueReasonUpdatedBy: 1,
+          issueReasonUpdatedAt: 1,
           fulfillmentNotes: 1,
           amazonAccount: 1,
           azOrderId: 1,
@@ -12045,6 +12111,11 @@ router.get('/stored-cancellations', requireAuth, requirePageAccess('Disputes'), 
         shipByDate: o.shipByDate || null, // Ship By date from Order (same field as FulfillmentDashboard)
         purchaseMarketplaceId: o.purchaseMarketplaceId,
         remark: o.remark || '', // Get remark from Order (same field as FulfillmentDashboard)
+        remarkUpdatedBy: o.remarkUpdatedBy || null,
+        remarkUpdatedAt: o.remarkUpdatedAt || null,
+        issueReason: o.issueReason || '',
+        issueReasonUpdatedBy: o.issueReasonUpdatedBy || null,
+        issueReasonUpdatedAt: o.issueReasonUpdatedAt || null,
         notes: o.fulfillmentNotes || '', // Get notes from Order (same field as FulfillmentDashboard)
         amazonAccount: o.amazonAccount || null,
         amazonOrderId: o.azOrderId || '',
@@ -12082,6 +12153,11 @@ router.get('/stored-cancellations', requireAuth, requirePageAccess('Disputes'), 
         shipByDate: orderMap[key]?.shipByDate || null, // Ship By date from Order (same field as FulfillmentDashboard)
         purchaseMarketplaceId: orderMap[key]?.purchaseMarketplaceId || c.marketplaceId || 'EBAY_US',
         remark: orderMap[key]?.remark || '', // Use remark from Order (same field as FulfillmentDashboard)
+        remarkUpdatedBy: orderMap[key]?.remarkUpdatedBy || null,
+        remarkUpdatedAt: orderMap[key]?.remarkUpdatedAt || null,
+        issueReason: orderMap[key]?.issueReason || '',
+        issueReasonUpdatedBy: orderMap[key]?.issueReasonUpdatedBy || null,
+        issueReasonUpdatedAt: orderMap[key]?.issueReasonUpdatedAt || null,
         notes: orderMap[key]?.notes || '', // Use notes from Order (same field as FulfillmentDashboard)
         amazonAccount: orderMap[key]?.amazonAccount || null,
         amazonOrderId: orderMap[key]?.amazonOrderId || '',
@@ -12201,7 +12277,7 @@ router.get('/stored-returns', async (req, res) => {
     // Lookup product names and order dates from Orders collection
     const orderIds = returns.map(r => r.orderId).filter(Boolean);
     const orders = orderIds.length
-      ? await Order.find({ orderId: { $in: orderIds } }, { orderId: 1, productName: 1, creationDate: 1, purchaseMarketplaceId: 1, sku: 1, lineItems: 1 }).lean()
+      ? await Order.find({ orderId: { $in: orderIds } }, { orderId: 1, productName: 1, creationDate: 1, purchaseMarketplaceId: 1, sku: 1, lineItems: 1, remark: 1, remarkUpdatedBy: 1, remarkUpdatedAt: 1 }).lean()
       : [];
     const orderMap = {};
     orders.forEach(o => {
@@ -12210,6 +12286,9 @@ router.get('/stored-returns', async (req, res) => {
         dateSold: o.creationDate,
         purchaseMarketplaceId: o.purchaseMarketplaceId,
         sku: extractOrderSku(o),
+        remark: o.remark || '',
+        remarkUpdatedBy: o.remarkUpdatedBy || null,
+        remarkUpdatedAt: o.remarkUpdatedAt || null,
       };
     });
 
@@ -12217,6 +12296,9 @@ router.get('/stored-returns', async (req, res) => {
     const returnsWithOrderData = returns.map(r => ({
       ...r,
       productName: orderMap[r.orderId]?.productName || null,
+      remark: orderMap[r.orderId]?.remark || '',
+      remarkUpdatedBy: orderMap[r.orderId]?.remarkUpdatedBy || null,
+      remarkUpdatedAt: orderMap[r.orderId]?.remarkUpdatedAt || null,
       sku: orderMap[r.orderId]?.sku || '',
       // Date Sold = Order's creation date (when order was placed)
       dateSold: orderMap[r.orderId]?.dateSold || r.transactionDate || null,
@@ -12298,9 +12380,14 @@ function asNonEmptyId(value) {
 
 function extractIssueStatus(source, prefer = '') {
   if (!source || typeof source !== 'object') return '';
-  const inquiry = asNonEmptyId(source.inquiryStatusEnum)
+  let inquiry = asNonEmptyId(source.inquiryStatusEnum)
     || asNonEmptyId(source.inquiryDetails?.inquiryStatusEnum)
     || asNonEmptyId(source.state);
+  // When eBay customer support resolves an inquiry, `state` becomes CLOSED but
+  // `inquiryStatusEnum` can stay WAITING_*_RESPONSE / OPEN — trust the closed state.
+  if (inquiry && String(source.state || '').toUpperCase() === 'CLOSED' && !/CLOSED|RESOLVED/i.test(inquiry)) {
+    inquiry = 'CLOSED';
+  }
   const cse = asNonEmptyId(source.caseStatusEnum)
     || asNonEmptyId(source.caseDetails?.caseStatusEnum);
   const dispute = asNonEmptyId(source.paymentDisputeStatus);
@@ -13879,7 +13966,7 @@ async function refreshStoredInquiryFromEbay(stored) {
   const detail = response.data || {};
   const tracking = parseShipmentTrackingDetails(detail);
   if (tracking) stored.shipmentTrackingDetails = tracking;
-  stored.status = detail.inquiryStatusEnum || detail.state || stored.status;
+  stored.status = extractIssueStatus(detail, 'inquiry') || stored.status;
   stored.rawData = { ...(stored.rawData || {}), ...detail };
   const due = extractSellerDueDate(stored.rawData, detail);
   if (due) stored.sellerResponseDueDate = due;
@@ -21811,7 +21898,14 @@ router.patch('/orders/:orderId/manual-fields', requireAuth, async (req, res) => 
     const order = await findOrderByIdOrOrderId(orderId);
     if (!order) return res.status(404).json({ error: 'Order not found' });
 
-    const result = await applyManualFieldUpdatesToOrder(order, updates);
+    let updatedBy = null;
+    const hasAuditedField = ['remark', 'issueReason'].some((f) => Object.prototype.hasOwnProperty.call(updates || {}, f));
+    if (hasAuditedField && req.user?.userId) {
+      const u = await User.findById(req.user.userId).select('username').lean();
+      updatedBy = u?.username || null;
+    }
+
+    const result = await applyManualFieldUpdatesToOrder(order, updates, { updatedBy });
 
     await result.order.populate({
       path: 'seller',
@@ -25285,6 +25379,33 @@ router.patch('/returns/:returnId/verdict', requireAuth, async (req, res) => {
   }
 });
 
+// Update Accountable / Product / Explanation (only the fields sent are changed)
+router.patch('/returns/:returnId/issue-fields', requireAuth, async (req, res) => {
+  try {
+    const { returnId } = req.params;
+    const update = {};
+    for (const field of ['accountable', 'product', 'explanation']) {
+      if (req.body?.[field] !== undefined) {
+        update[field] = String(req.body[field] ?? '').trim();
+      }
+    }
+    if (!Object.keys(update).length) {
+      return res.status(400).json({ error: 'No fields to update' });
+    }
+
+    const returnDoc = await Return.findOneAndUpdate({ returnId }, { $set: update }, { new: true });
+
+    if (!returnDoc) {
+      return res.status(404).json({ error: 'Return not found' });
+    }
+
+    res.json({ success: true, return: returnDoc });
+  } catch (err) {
+    console.error('Error updating return issue fields:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Mark / unmark a return as SNAD (manual BBE override)
 router.patch('/returns/:returnId/mark-snad', requireAuth, async (req, res) => {
   try {
@@ -25827,7 +25948,25 @@ router.get('/awaiting-sheet-summary', requireAuth, requirePageAccess('AwaitingSh
 
 const STORE_OVERVIEW_CACHE_TTL_MS = 10 * 60 * 1000;
 const STORE_OVERVIEW_SELLER_CONCURRENCY = 6;
+const STORE_OVERVIEW_USAGE_MAX_TIME_MS = 25 * 1000;
+const STORE_OVERVIEW_USAGE_CACHE_TTL_MS = 5 * 60 * 1000;
 const storeOverviewCache = new Map();
+let storeOverviewUsageCache = null; // { key, expiresAt, data }
+
+async function getCachedFreeListingUsageMaps(sellerIds, { forceRefresh = false } = {}) {
+  const key = sellerIds.map(String).sort().join(',');
+  if (
+    !forceRefresh
+    && storeOverviewUsageCache
+    && storeOverviewUsageCache.key === key
+    && Date.now() < storeOverviewUsageCache.expiresAt
+  ) {
+    return storeOverviewUsageCache.data;
+  }
+  const data = await buildFreeListingUsageMaps(sellerIds);
+  storeOverviewUsageCache = { key, expiresAt: Date.now() + STORE_OVERVIEW_USAGE_CACHE_TTL_MS, data };
+  return data;
+}
 
 function getStoreOverviewCacheEntry(sellerId) {
   const entry = storeOverviewCache.get(String(sellerId));
@@ -26004,17 +26143,22 @@ function buildEndedFreeInsertAggregateStages({
   statusMatch,
   groupItemIds = false,
 }) {
+  // Rooted $or so each branch can use its own index (seller+startTime / seller+endTime)
+  // instead of scanning every listing of the store behind a non-selective $nin.
   return [
     {
       $match: {
-        ...statusMatch,
-        seller: { $in: sellerInList },
-        startTime: { $type: 'date' },
         $or: [
-          { startTime: { $gte: monthStart, $lt: monthEnd } },
           {
-            startTime: { $lt: monthStart },
+            seller: { $in: sellerInList },
+            startTime: { $gte: monthStart, $lt: monthEnd },
+            ...statusMatch,
+          },
+          {
+            seller: { $in: sellerInList },
             endTime: { $gte: monthStart, $type: 'date' },
+            startTime: { $lt: monthStart, $type: 'date' },
+            ...statusMatch,
           },
         ],
       },
@@ -26115,11 +26259,12 @@ async function buildFreeListingUsageMaps(sellerIds) {
   const nonActiveStatuses = { $nin: ['Active', 'ACTIVE', 'active'] };
 
   const endedStatusMatch = { listingStatus: nonActiveStatuses };
+  const maxTimeMS = STORE_OVERVIEW_USAGE_MAX_TIME_MS;
   const [activeGroups, newGroups, renewGroups, endedFromActiveListing, endedFromListing] = await Promise.all([
     ActiveListing.aggregate([
       { $match: { ...activeListingStatusFilter(), seller: { $in: sellerInList } } },
       { $group: { _id: { $toString: { $ifNull: ['$seller', ''] } }, count: { $sum: 1 } } },
-    ]),
+    ]).option({ maxTimeMS }),
     ActiveListing.aggregate([
       {
         $match: {
@@ -26129,14 +26274,14 @@ async function buildFreeListingUsageMaps(sellerIds) {
         },
       },
       { $group: { _id: { $toString: { $ifNull: ['$seller', ''] } }, count: { $sum: 1 } } },
-    ]),
+    ]).option({ maxTimeMS }),
     ActiveListing.aggregate(
       buildCalendarMonthRenewAggregateStages({
         sellerInList,
         monthStart,
         monthEnd,
       })
-    ),
+    ).option({ maxTimeMS }),
     ActiveListing.aggregate(
       buildEndedFreeInsertAggregateStages({
         sellerInList,
@@ -26146,7 +26291,7 @@ async function buildFreeListingUsageMaps(sellerIds) {
         statusMatch: endedStatusMatch,
         groupItemIds: true,
       })
-    ),
+    ).option({ maxTimeMS }),
     Listing.aggregate(
       buildEndedFreeInsertAggregateStages({
         sellerInList,
@@ -26156,7 +26301,7 @@ async function buildFreeListingUsageMaps(sellerIds) {
         statusMatch: endedStatusMatch,
         groupItemIds: true,
       })
-    ),
+    ).option({ maxTimeMS }),
   ]);
 
   for (const g of activeGroups) {
@@ -26364,6 +26509,14 @@ router.get('/store-overview/all', requireAuth, requirePageAccess('StoreOverview'
 
     console.log(`[Store Overview] Loading ${sellers.length} stores (refresh=${forceRefresh})...`);
 
+    // Start DB usage aggregates alongside the eBay calls instead of after them.
+    const usagePromise = sellerIds.length
+      ? getCachedFreeListingUsageMaps(sellerIds, { forceRefresh }).catch((aggErr) => {
+          console.warn('[Store Overview] Free-listing usage aggregate failed:', aggErr.message);
+          return null;
+        })
+      : Promise.resolve(null);
+
     const runLimited = pLimit(STORE_OVERVIEW_SELLER_CONCURRENCY);
     const outcomes = await Promise.all(
       sellers.map((seller) => runLimited(() => fetchStoreOverviewForSeller(seller, { forceRefresh })))
@@ -26378,19 +26531,12 @@ router.get('/store-overview/all', requireAuth, requirePageAccess('StoreOverview'
     });
 
     // Free-listing usage: new + calendar renews already due + ended that started this month
-    let usageMaps = {
+    const usageMaps = (await usagePromise) || {
       monthStart: getEbayFreeListingMonthStart(),
       activeMap: new Map(),
       endedMonthMap: new Map(),
       usedEstMap: new Map(),
     };
-    if (sellerIds.length) {
-      try {
-        usageMaps = await buildFreeListingUsageMaps(sellerIds);
-      } catch (aggErr) {
-        console.warn('[Store Overview] Free-listing usage aggregate failed:', aggErr.message);
-      }
-    }
 
     const enrichedRows = rows.map((row) => {
       const sid = String(row.sellerId);
@@ -30433,6 +30579,163 @@ function filterFinancesTransactionsByFeeType(transactions, feeType) {
   });
 }
 
+// ============================================
+// STORED TRANSACTIONS (eBay → MongoDB in the background; the page reads MongoDB only)
+// ============================================
+const FINANCES_SYNC_MAX_DAYS = 100;
+let financesSyncJob = { running: false, total: 0, done: 0, current: '', saved: 0, errors: [], startedAt: null, finishedAt: null };
+
+/** Every page of one eBay list. Waits out burst limits instead of losing the store. */
+async function fetchAllFinancesPages(url, listKey, accessToken, marketplaceId, filters) {
+  const all = [];
+  const limit = 200;
+  let rateLimitRetries = 0;
+  for (let offset = 0; ;) {
+    try {
+      const response = await financesAxiosGet(url, {
+        headers: financesApiHeaders(accessToken, marketplaceId),
+        params: { filter: filters, limit, offset },
+        paramsSerializer: (p) => qs.stringify(p, { arrayFormat: 'repeat' }),
+        timeout: 90000,
+      });
+      const batch = response.data?.[listKey] || [];
+      all.push(...batch);
+      if (batch.length < limit) return all;
+      offset += limit;
+    } catch (err) {
+      if (!isFinancesRateLimitError(err) || rateLimitRetries >= 5) throw err;
+      rateLimitRetries += 1;
+      await delayMs((err.retryAfterMs || financesQuotaBlockedMs() || 60000) + 1000);
+    }
+  }
+}
+
+async function syncFinancesTransactionsForStore(seller, from, to) {
+  const syncedAt = new Date();
+  const range = `[${from.toISOString()}..${to.toISOString()}]`;
+  const rows = [];
+  // Any failed marketplace fails the store, so partial data is never marked as synced.
+  for (const marketplaceId of FINANCES_PICKER_MARKETPLACES) {
+    const sellerDoc = await resolveSellerWithEbayTokens(seller._id);
+    const accessToken = await ensureValidToken(sellerDoc);
+    const transactions = await fetchAllFinancesPages(
+      'https://apiz.ebay.com/sell/finances/v1/transaction',
+      'transactions', accessToken, marketplaceId, [`transactionDate:${range}`],
+    );
+    const payouts = await fetchAllFinancesPages(
+      'https://apiz.ebay.com/sell/finances/v1/payout',
+      'payouts', accessToken, marketplaceId, [`payoutDate:${range}`],
+    );
+    rows.push(
+      ...tagFinancesTransactionsWithMarketplace(transactions, marketplaceId),
+      ...payouts
+        .filter((p) => ['INITIATED', 'SUCCEEDED'].includes(String(p.payoutStatus || '').toUpperCase()))
+        .map((p) => normalizeFinancesPayoutRow(p, marketplaceId)),
+    );
+  }
+  return saveStoreSync({
+    sellerId: seller._id,
+    sellerName: resolveStoreDisplayName(seller),
+    rows: enrichFinancesTransactions(rows),
+    from,
+    to,
+    syncedAt,
+  });
+}
+
+/** Starts a background sync. Returns false when one is already running. */
+function startFinancesTransactionsSync(sellers, from, to) {
+  if (financesSyncJob.running) return false;
+  financesSyncJob = { running: true, total: sellers.length, done: 0, current: '', saved: 0, errors: [], startedAt: new Date(), finishedAt: null };
+  const job = financesSyncJob;
+
+  void (async () => {
+    for (const seller of sellers) {
+      job.current = resolveStoreDisplayName(seller);
+      try {
+        job.saved += await syncFinancesTransactionsForStore(seller, from, to);
+      } catch (err) {
+        const message = err.response?.data?.errors?.[0]?.message || err.message || 'Sync failed';
+        console.error(`[Finances Sync] ${job.current}:`, message);
+        job.errors.push({ sellerName: job.current, error: message });
+        await saveStoreSyncError(seller._id, message).catch(() => {});
+      }
+      job.done += 1;
+    }
+  })().finally(() => {
+    job.running = false;
+    job.current = '';
+    job.finishedAt = new Date();
+  });
+  return true;
+}
+
+export async function scheduledSyncFinancesTransactions() {
+  const sellers = await Seller.find({
+    isStoreActive: { $ne: false },
+    'ebayTokens.refresh_token': { $exists: true, $nin: [null, ''] },
+  }).select('_id user').populate('user', 'username email').lean();
+  const to = new Date();
+  // 35 days: the current month, plus status changes on the end of the previous one.
+  const from = new Date(to.getTime() - 35 * 24 * 60 * 60 * 1000);
+  return startFinancesTransactionsSync(sellers, from, to);
+}
+
+async function resolveRequestedFinancesSellers(req, sellerId) {
+  const sellers = await getSellersForEbayApiPicker(req);
+  const id = String(sellerId || '').trim();
+  if (!id || id === '__all__') return sellers;
+  return sellers.filter((s) => String(s._id) === id);
+}
+
+router.get('/finances/transactions/stored', requireAuth, requirePageAccess('FinancesTransactions'), async (req, res) => {
+  try {
+    const { fromDate, toDate } = req.query;
+    if (!fromDate || !toDate) return res.status(400).json({ success: false, error: 'fromDate and toDate are required' });
+    const sellers = await resolveRequestedFinancesSellers(req, req.query.sellerId);
+    const [result, coverage] = await Promise.all([
+      queryStoredTransactions(req.query, sellers.map((s) => s._id)),
+      getSyncCoverage(
+        sellers.map((s) => ({ sellerId: String(s._id), sellerName: resolveStoreDisplayName(s) })),
+        fromDate,
+        toDate,
+      ),
+    ]);
+    return res.json({ success: true, ...result, coverage });
+  } catch (err) {
+    console.error('[Finances Stored Transactions] Error:', err.message);
+    return res.status(500).json({ success: false, error: err.message || 'Failed to load transactions' });
+  }
+});
+
+router.post('/finances/transactions/sync', requireAuth, requirePageAccess('FinancesTransactions'), async (req, res) => {
+  try {
+    const from = new Date(req.body?.fromDate);
+    const to = new Date(Math.min(new Date(req.body?.toDate).getTime(), Date.now()));
+    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime()) || from >= to) {
+      return res.status(400).json({ success: false, error: 'Choose a valid date range that has started' });
+    }
+    if (to - from > FINANCES_SYNC_MAX_DAYS * 24 * 60 * 60 * 1000) {
+      return res.status(400).json({ success: false, error: `Sync at most ${FINANCES_SYNC_MAX_DAYS} days at a time` });
+    }
+    const sellers = await resolveRequestedFinancesSellers(req, req.body?.sellerId);
+    if (!sellers.length) return res.status(404).json({ success: false, error: 'No connected store found' });
+    const started = startFinancesTransactionsSync(sellers, from, to);
+    return res.status(started ? 202 : 409).json({
+      success: started,
+      error: started ? undefined : 'A sync is already running. Wait for it to finish.',
+      job: financesSyncJob,
+    });
+  } catch (err) {
+    console.error('[Finances Sync] Error:', err.message);
+    return res.status(500).json({ success: false, error: err.message || 'Failed to start sync' });
+  }
+});
+
+router.get('/finances/transactions/sync-status', requireAuth, requirePageAccess('FinancesTransactions'), (req, res) => {
+  res.json({ success: true, job: financesSyncJob });
+});
+
 router.get('/finances/transactions/all', requireAuth, requirePageAccess('FinancesTransactions'), async (req, res) => {
   try {
     const sellers = await getSellersForEbayApiPicker(req);
@@ -31242,16 +31545,39 @@ async function fetchMarketingCampaignsForSeller(seller, query, { limitOverride, 
     };
   }
 
-  const perMarketplaceLimit = limitOverride ?? Math.min(200, Math.max(1, parseInt(query.limit || '50', 10) || 50));
+  const limit = limitOverride ?? Math.min(500, Math.max(1, parseInt(query.limit || '50', 10) || 50));
+  const offset = offsetOverride ?? Math.max(0, parseInt(query.offset || '0', 10) || 0);
+  const bulkFetch = limitOverride != null && offsetOverride === 0;
+
+  // Rows from every marketplace are merged and sorted, then this page is cut
+  // out of the result, so each marketplace must supply at least
+  // offset + limit rows (in pages of up to 500), not just its first 200.
+  const needed = bulkFetch ? limitOverride : offset + limit;
   const pageResults = await Promise.all(marketplaceIds.map(async (marketplaceId) => {
+    const campaigns = [];
+    let exhausted = false;
     try {
-      return await fetchMarketingCampaignsPageForMarketplace(accessToken, marketplaceId, query, {
-        limitOverride: perMarketplaceLimit,
-        offsetOverride: 0,
-      });
+      while (campaigns.length < needed) {
+        const pageLimit = Math.min(500, needed - campaigns.length);
+        const page = await fetchMarketingCampaignsPageForMarketplace(accessToken, marketplaceId, query, {
+          limitOverride: pageLimit,
+          offsetOverride: campaigns.length,
+        });
+        campaigns.push(...page.campaigns);
+        const reportedTotal = Number(page.pagination?.total);
+        if (
+          page.campaigns.length < pageLimit
+          || (Number.isFinite(reportedTotal) && campaigns.length >= reportedTotal)
+        ) {
+          exhausted = true;
+          break;
+        }
+      }
     } catch {
-      return { marketplaceId, campaigns: [] };
+      // A marketplace the seller does not use (or a failed call) adds no rows
+      exhausted = true;
     }
+    return { marketplaceId, campaigns, exhausted };
   }));
 
   const merged = sortMergedMarketingRows(
@@ -31262,10 +31588,9 @@ async function fetchMarketingCampaignsForSeller(seller, query, { limitOverride, 
     query.sort,
     'campaignName',
   );
-
-  const limit = limitOverride ?? Math.min(500, Math.max(1, parseInt(query.limit || '50', 10) || 50));
-  const offset = offsetOverride ?? Math.max(0, parseInt(query.offset || '0', 10) || 0);
-  const bulkFetch = limitOverride != null && offsetOverride === 0;
+  // The total is only known once every marketplace has been read to the end;
+  // otherwise report none and let the client page by "got a full page".
+  const complete = pageResults.every((result) => result.exhausted);
 
   return {
     marketplaceId: 'ALL',
@@ -31274,7 +31599,7 @@ async function fetchMarketingCampaignsForSeller(seller, query, { limitOverride, 
     pagination: {
       limit: String(limit),
       offset: String(offset),
-      total: merged.length,
+      total: complete ? merged.length : null,
       href: null,
       next: null,
       prev: null,
@@ -31395,7 +31720,11 @@ function stableQueryString(query = {}) {
 
 function buildMarketingCacheKey(req, scope) {
   const userKey = String(req.user?.userId || 'anon');
-  return `mkt:${userKey}:${scope}:${stableQueryString(req.query || {})}`;
+  // `refresh` only says whether to bypass the cache. Keeping it out of the key
+  // means a refreshed result replaces the entry normal loads read, instead of
+  // being written beside it under a key nobody reads.
+  const { refresh, ...query } = req.query || {};
+  return `mkt:${userKey}:${scope}:${stableQueryString(query)}`;
 }
 
 async function readMarketingCache(cacheKey) {
@@ -31414,9 +31743,26 @@ async function writeMarketingCache(cacheKey, payload) {
   );
 }
 
-async function invalidateMarketingCacheForUser(userId) {
-  const prefix = `mkt:${String(userId)}:`;
-  await MarketingViewCache.deleteMany({ _id: { $regex: `^${prefix}` } });
+// After a campaign/promotion write (create, pause, resume, end, update,
+// delete), drop every cached view that can include that seller's rows:
+//  - the in-process per-seller cache that the "All Stores" endpoints read
+//    (10 min TTL), for this seller, or all of it when the seller is unknown;
+//  - the Mongo view cache for every user, since another user's All Stores
+//    view includes the same seller too. Writes are rare, and rebuilding the
+//    views is cheap because the other sellers stay in the memory cache.
+// Leaving either one stale made auto-extend see the old endDate and extend
+// the same campaign again on every reload.
+async function invalidateMarketingCaches({ sellerId } = {}) {
+  const sid = sellerId ? String(sellerId) : '';
+  if (!sid) {
+    marketingSellerMemoryCache.clear();
+  } else {
+    for (const key of marketingSellerMemoryCache.keys()) {
+      // keys look like `${kind}:${sellerId}:${query}`
+      if (key.split(':')[1] === sid) marketingSellerMemoryCache.delete(key);
+    }
+  }
+  await MarketingViewCache.deleteMany({ _id: { $regex: '^mkt:' } });
 }
 
 router.get('/marketing/campaigns/all', requireAuth, requirePageAccess(['MarketingCampaigns', 'AdsAndMarketing']), async (req, res) => {
@@ -31495,6 +31841,9 @@ router.get('/marketing/campaigns/all', requireAuth, requirePageAccess(['Marketin
 });
 
 router.get('/marketing/campaigns', requireAuth, requirePageAccess(['MarketingCampaigns', 'AdsAndMarketing']), async (req, res) => {
+  if (!mongoose.Types.ObjectId.isValid(String(req.query.sellerId || ''))) {
+    return res.status(400).json({ success: false, error: 'A valid sellerId is required' });
+  }
   try {
     const refresh = String(req.query.refresh || '').toLowerCase();
     const bypassCache = refresh === '1' || refresh === 'true' || refresh === 'yes';
@@ -31634,7 +31983,7 @@ router.post('/marketing/campaigns/create', requireAuth, requirePageAccess(['Mark
       return sendEbayMarketingCampaignError(res, response, data, 'Failed to create campaign');
     }
 
-    await invalidateMarketingCacheForUser(req.user?.userId);
+    await invalidateMarketingCaches({ sellerId: req.body?.sellerId || req.query?.sellerId });
     return res.status(201).json({
       success: true,
       docsUrl: CREATE_CAMPAIGN_DOCS,
@@ -31677,7 +32026,7 @@ async function handleCampaignLifecycleRoute(req, res, action, docsUrl) {
       return sendEbayMarketingCampaignError(res, response, data, `Failed to ${action} campaign`);
     }
 
-    await invalidateMarketingCacheForUser(req.user?.userId);
+    await invalidateMarketingCaches({ sellerId: req.body?.sellerId || req.query?.sellerId });
     return res.json({
       success: true,
       docsUrl,
@@ -31842,7 +32191,7 @@ router.post('/marketing/campaigns/update-identification', requireAuth, requirePa
       return sendEbayMarketingCampaignError(res, response, data, 'Failed to update campaign');
     }
 
-    await invalidateMarketingCacheForUser(req.user?.userId);
+    await invalidateMarketingCaches({ sellerId: req.body?.sellerId || req.query?.sellerId });
     return res.json({
       success: true,
       docsUrl: UPDATE_CAMPAIGN_IDENTIFICATION_DOCS,
@@ -32188,6 +32537,9 @@ router.get('/marketing/promotions/all', requireAuth, requirePageAccess(['Marketi
 });
 
 router.get('/marketing/promotions', requireAuth, requirePageAccess(['MarketingPromotions', 'AdsAndMarketing']), async (req, res) => {
+  if (!mongoose.Types.ObjectId.isValid(String(req.query.sellerId || ''))) {
+    return res.status(400).json({ success: false, error: 'A valid sellerId is required' });
+  }
   try {
     const refresh = String(req.query.refresh || '').toLowerCase();
     const bypassCache = refresh === '1' || refresh === 'true' || refresh === 'yes';
@@ -32293,7 +32645,7 @@ router.post('/marketing/promotions/create', requireAuth, requirePageAccess(['Mar
         });
       }
 
-      await invalidateMarketingCacheForUser(req.user?.userId);
+      await invalidateMarketingCaches({ sellerId: req.body?.sellerId || req.query?.sellerId });
       return res.status(201).json({
         success: true,
         docsUrl: CREATE_ITEM_PRICE_MARKDOWN_DOCS,
@@ -32349,7 +32701,7 @@ router.post('/marketing/promotions/create', requireAuth, requirePageAccess(['Mar
       });
     }
 
-    await invalidateMarketingCacheForUser(req.user?.userId);
+    await invalidateMarketingCaches({ sellerId: req.body?.sellerId || req.query?.sellerId });
     return res.status(201).json({
       success: true,
       docsUrl: CREATE_ITEM_PROMOTION_DOCS,
@@ -32464,7 +32816,7 @@ router.put('/marketing/promotions/update', requireAuth, requirePageAccess(['Mark
       return sendEbayItemPromotionError(res, response, data, 'Failed to update promotion');
     }
 
-    await invalidateMarketingCacheForUser(req.user?.userId);
+    await invalidateMarketingCaches({ sellerId: req.body?.sellerId || req.query?.sellerId });
     return res.json({
       success: true,
       docsUrl: isMarkdown ? UPDATE_ITEM_PRICE_MARKDOWN_DOCS : UPDATE_ITEM_PROMOTION_DOCS,
@@ -32505,7 +32857,7 @@ async function handlePromotionLifecycleRoute(req, res, action) {
       return sendEbayItemPromotionError(res, response, data, `Failed to ${action} promotion`);
     }
 
-    await invalidateMarketingCacheForUser(req.user?.userId);
+    await invalidateMarketingCaches({ sellerId: req.body?.sellerId || req.query?.sellerId });
     return res.json({
       success: true,
       action,
@@ -32564,7 +32916,7 @@ router.delete('/marketing/promotions/delete', requireAuth, requirePageAccess(['M
       return sendEbayItemPromotionError(res, response, data, 'Failed to delete promotion');
     }
 
-    await invalidateMarketingCacheForUser(req.user?.userId);
+    await invalidateMarketingCaches({ sellerId: req.body?.sellerId || req.query?.sellerId });
     return res.json({
       success: true,
       docsUrl: isMarkdown ? DELETE_ITEM_PRICE_MARKDOWN_DOCS : DELETE_ITEM_PROMOTION_DOCS,
