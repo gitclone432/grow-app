@@ -12,11 +12,19 @@ import {
 const router = Router();
 const fulfilmentAccess = requirePageAccess(['EtsyReturnLabels', 'EtsyOrderFulfilment']);
 
-// GET /api/etsy/return-labels/source-ids — fulfilment rows that already have a return label
+// GET /api/etsy/return-labels/source-ids — fulfilment rows that already have a return label,
+// with the date each one was assigned to return
 router.get('/source-ids', requireAuth, fulfilmentAccess, async (req, res) => {
   try {
-    const ids = await EtsyReturnLabel.distinct('sourceOrder', { sourceOrder: { $ne: null } });
-    res.json({ sourceOrderIds: ids.map(String) });
+    const labels = await EtsyReturnLabel.find({ sourceOrder: { $ne: null } })
+      .select('sourceOrder createdAt')
+      .lean();
+    res.json({
+      assignments: labels.map((label) => ({
+        sourceOrderId: String(label.sourceOrder),
+        assignedAt: label.createdAt,
+      })),
+    });
   } catch (err) {
     console.error('[Etsy Return Labels] source-ids failed:', err);
     res.status(500).json({ error: err.message });
