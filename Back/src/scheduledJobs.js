@@ -16,6 +16,7 @@ import {
   withEbayPollRun,
 } from './routes/ebay.js';
 import { refreshDiscountAlertsCache } from './routes/discounts.js';
+import { syncAdCampaignsAllSellers } from './routes/adCampaigns.js';
 import { scheduledSkuIndexSyncAllSellers } from './lib/skuIndexSync.js';
 import { importTransactionsFromGmail } from './utils/gmailTransactionImporter.js';
 import { runScheduledDirectListJobs } from './lib/directListJobRunner.js';
@@ -160,6 +161,14 @@ export const CRON_JOB_DEFINITIONS = [
     label: 'Refunds auto-assign (Return / INR)',
     description: 'Add refunded, non-cancelled orders sold on/after 2026-11-01 to the Refunds page: eBay Return record → Return, eBay INR case → INR, otherwise by Case Category (Return / INR). Also syncs every row\'s Refund Amt (from the Refunds column) and Status (Case Opened if any eBay case or return exists, else Case Not Opened). First re-fetches refund-related orders from eBay (Fulfillment getOrder, max 400/run) so refunds and payment status are current.',
     cronExpr: '*/30 * * * *',
+    timezone: 'Asia/Kolkata',
+    enabled: true,
+  },
+  {
+    jobKey: 'adCampaignsSync',
+    label: 'Ad Campaigns daily data sync',
+    description: 'Store eBay daily Promoted Listings campaign figures in MongoDB so the Ad Campaigns page reads them instead of waiting on eBay reports. Runs after the eBay (US Pacific) day (US Pacific) has ended; only new days and recent days that may still change are fetched.',
+    cronExpr: '0 14 * * *',
     timezone: 'Asia/Kolkata',
     enabled: true,
   },
@@ -343,6 +352,11 @@ async function runSkuIndexSyncAllSellers() {
   console.log(`[CRON] SKU index sync finished ${Array.isArray(results) ? results.length : 0} seller(s)`);
 }
 
+async function runAdCampaignsSync() {
+  const { sellers, days } = await syncAdCampaignsAllSellers();
+  console.log(`[CRON] Ad Campaigns sync: ${days} campaign-group day(s) fetched for ${sellers} seller(s)`);
+}
+
 async function runDiscountAlertsCacheRefresh() {
   console.log('[CRON] Refreshing discount alerts cache...');
   await refreshDiscountAlertsCache();
@@ -388,6 +402,7 @@ async function runRefundAutoAssign() {
 const CRON_JOB_HANDLERS = {
   financesTransactionsSync: scheduledSyncFinancesTransactions,
   refundAutoAssign: runRefundAutoAssign,
+  adCampaignsSync: runAdCampaignsSync,
   dailyTimerAutoStop: runDailyTimerAutoStop,
   csvAutoUpload: runCsvAutoUpload,
   directListBulkJobs: runDirectListBulkJobs,
