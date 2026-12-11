@@ -31,7 +31,7 @@ const USER_ROLES = [
 export const createUserSchema = z.object({
   username: z.string().min(1, 'Username is required'),
   password: z.string().min(1, 'Password is required'),
-  newUserRole: z.enum(USER_ROLES, { errorMap: () => ({ message: 'Invalid role' }) }),
+  newUserRole: z.enum(USER_ROLES, { error: 'Invalid role' }),
   // email is optional — if provided it must be a valid address or an empty string
   email: z.union([z.string().email('Invalid email format'), z.literal('')]).optional(),
   department: z.string().optional(),
@@ -47,7 +47,7 @@ export const createLeaveSchema = z.object({
 
 export const updateLeaveStatusSchema = z.object({
   status: z.enum(['approved', 'rejected'], {
-    errorMap: () => ({ message: 'Status must be "approved" or "rejected"' }),
+    error: 'Status must be "approved" or "rejected"',
   }),
   rejectionReason: z.string().optional(),
 });
@@ -101,7 +101,7 @@ export const createPaymentAccountSchema = z.object({
 // ── Financial transactions ────────────────────────────────────────────────────
 
 export const createSalarySchema = z.object({
-  year: z.number({ invalid_type_error: 'Year must be a number' })
+  year: z.number({ error: 'Year must be a number' })
     .int()
     .min(2000, 'Year must be 2000 or later')
     .max(2099, 'Year must be 2099 or earlier'),
@@ -113,9 +113,9 @@ export const createTransactionSchema = z.object({
   date: z.string().min(1, 'Date is required'),
   bankAccount: z.string().min(1, 'Bank account is required'),
   transactionType: z.enum(['Debit', 'Credit'], {
-    errorMap: () => ({ message: 'Transaction type must be "Debit" or "Credit"' }),
+    error: 'Transaction type must be "Debit" or "Credit"',
   }),
-  amount: z.coerce.number({ invalid_type_error: 'Amount must be a number' }),
+  amount: z.coerce.number({ error: 'Amount must be a number' }),
   remark: z.string().optional(),
   creditCardName: z.string().optional(),
 });
@@ -125,7 +125,7 @@ export const updateTransactionSchema = createTransactionSchema.partial();
 const extraExpenseFields = {
   date: z.string().min(1, 'Date is required'),
   name: z.string().min(1, 'Name of Expenditure is required'),
-  amount: z.coerce.number({ invalid_type_error: 'Amount must be a number' }),
+  amount: z.coerce.number({ error: 'Amount must be a number' }),
   paidBy: z.string().min(1, 'paidBy is required'),
   category: z.string().optional(),
   remark: z.string().optional(),
@@ -162,7 +162,7 @@ export const createTaskSchema = z.object({
 export const createAssignmentSchema = z.object({
   taskId: z.string().min(1, 'Task is required'),
   listerId: z.string().min(1, 'Lister is required'),
-  quantity: z.number({ invalid_type_error: 'Quantity must be a number' }).int().min(1, 'Quantity must be at least 1'),
+  quantity: z.number({ error: 'Quantity must be a number' }).int().min(1, 'Quantity must be at least 1'),
   listingPlatformId: z.string().min(1, 'Listing platform is required'),
   storeId: z.string().min(1, 'Store is required'),
   notes: z.string().optional(),
@@ -283,9 +283,9 @@ const storeSubscriptionFields = {
   month: z.string().regex(/^\d{4}-\d{2}$/, 'Month must be in YYYY-MM format'),
   sellerId: z.string().min(1, 'Seller is required'),
   billingCycle: z.enum(['monthly', 'yearly'], {
-    errorMap: () => ({ message: 'Billing cycle must be monthly or yearly' }),
+    error: 'Billing cycle must be monthly or yearly',
   }),
-  amount: z.coerce.number({ invalid_type_error: 'Amount must be a number' }).min(0, 'Amount cannot be negative'),
+  amount: z.coerce.number({ error: 'Amount must be a number' }).min(0, 'Amount cannot be negative'),
   notes: z.string().optional(),
 };
 
@@ -312,7 +312,7 @@ const UPLOAD_LIMIT_COUNTRIES = ['US', 'UK', 'AU', 'Canada'];
 export const sellerUploadLimitSchema = z.object({
   sellerId: z.string().min(1, 'sellerId is required'),
   country: z.enum(UPLOAD_LIMIT_COUNTRIES, {
-    errorMap: () => ({ message: 'country must be one of: US, UK, AU, Canada' }),
+    error: 'country must be one of: US, UK, AU, Canada',
   }),
   limit: z.coerce.number().int().min(1, 'limit must be a positive integer'),
 });
@@ -320,7 +320,7 @@ export const sellerUploadLimitSchema = z.object({
 export const sellerUploadLimitCheckQuerySchema = z.object({
   sellerId: z.string().min(1, 'sellerId is required'),
   country: z.enum(UPLOAD_LIMIT_COUNTRIES, {
-    errorMap: () => ({ message: 'country must be one of: US, UK, AU, Canada' }),
+    error: 'country must be one of: US, UK, AU, Canada',
   }),
 });
 
@@ -381,11 +381,11 @@ export const createUserCategoryTargetSchema = z.object({
   userId: objectIdSchema,
   sellerId: objectIdSchema,
   marketplace: z.enum(USER_CATEGORY_TARGET_MARKETPLACES, {
-    errorMap: () => ({ message: 'marketplace must be one of: US, UK, AU, Canada' }),
+    error: 'marketplace must be one of: US, UK, AU, Canada',
   }),
   categoryId: objectIdSchema,
   rangeId: optionalObjectIdSchema,
   dailyDesiredQuantity: z.coerce.number({
-    invalid_type_error: 'Daily desired quantity must be a number greater than or equal to 0',
+    error: 'Daily desired quantity must be a number greater than or equal to 0',
   }).min(0, 'Daily desired quantity must be a number greater than or equal to 0'),
 });

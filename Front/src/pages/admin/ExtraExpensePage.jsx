@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState, useRef } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
     Alert,
     Box,
@@ -21,6 +21,7 @@ import {
     Select,
     Snackbar,
     Stack,
+    Tab,
     Table,
     TableBody,
     TableCell,
@@ -28,6 +29,7 @@ import {
     TableFooter,
     TableHead,
     TableRow,
+    Tabs,
     TextField,
     Autocomplete,
     Tooltip as MuiTooltip,
@@ -55,6 +57,8 @@ import {
     YAxis,
 } from 'recharts';
 import api from '../../lib/api';
+import errorMessage from '../../utils/errorMessage';
+import SoftwareExpensesTab from './SoftwareExpensesTab.jsx';
 
 const PAYMENT_METHODS = ['Cash', 'UPI', 'Card', 'Bank Transfer', 'Payoneer', 'Other', 'Growmentality'];
 const DIALOG_PAID_BY_ORDER = ['Sachin Sir', 'Sakchi', 'Satya Sir', 'Shubhankar Sir', 'Bapun', 'Soubhagya Sir'];
@@ -369,7 +373,7 @@ const MobileExpenseCard = ({ expense, onEdit, onDelete }) => {
     );
 };
 
-function CreditHistoryTable({ onClose }) {
+function CreditHistoryTable({ onChanged }) {
     const [creditHistory, setCreditHistory] = useState([]);
     const [creditHistoryLoading, setCreditHistoryLoading] = useState(true);
     const [deletingId, setDeletingId] = useState(null);
@@ -396,8 +400,8 @@ function CreditHistoryTable({ onClose }) {
             setDeletingId(id);
             await api.delete(`/cash-credit/history/${id}`);
             setCreditHistory(creditHistory.filter(r => r._id !== id));
-            // Refresh global credit summary after deleting a credit history record
-            fetchCredit();
+            // Refresh the page totals after deleting a credit history record
+            onChanged();
         } catch (error) {
             console.error('Error deleting record:', error);
         } finally {
@@ -623,7 +627,7 @@ const ExtraExpensePage = () => {
         } catch (error) {
             setSnackbar({
                 open: true,
-                message: error.response?.data?.error || 'Failed to add credit',
+                message: errorMessage(error, 'Failed to add credit'),
                 severity: 'error',
             });
         } finally {
@@ -702,7 +706,7 @@ const ExtraExpensePage = () => {
         } catch (error) {
             setSnackbar({
                 open: true,
-                message: error.response?.data?.error || error.message || 'Failed to save',
+                message: errorMessage(error, 'Failed to save'),
                 severity: 'error',
             });
         } finally {
@@ -2413,7 +2417,7 @@ const ExtraExpensePage = () => {
                     </IconButton>
                 </DialogTitle>
                 <DialogContent>
-                    <CreditHistoryTable onClose={() => setOpenCreditHistoryDialog(false)} />
+                    <CreditHistoryTable onChanged={() => { fetchCredit(); fetchExpenses(); }} />
                 </DialogContent>
             </Dialog>
 
@@ -2436,4 +2440,45 @@ const ExtraExpensePage = () => {
     );
 };
 
-export default ExtraExpensePage;
+const ExtraExpensesWithTabs = () => {
+    const [searchParams, setSearchParams] = useSearchParams();
+    const tab = searchParams.get('tab') === 'software' ? 'software' : 'general';
+
+    const [opened, setOpened] = useState(() => ({ [tab]: true }));
+    useEffect(() => { setOpened((o) => (o[tab] ? o : { ...o, [tab]: true })); }, [tab]);
+
+    const changeTab = (_, next) => {
+        const params = new URLSearchParams(searchParams);
+        if (next === 'software') params.set('tab', next);
+        else params.delete('tab');
+        setSearchParams(params);
+    };
+
+    return (
+        <Box>
+            <Tabs
+                value={tab}
+                onChange={changeTab}
+                aria-label="Expense type"
+                sx={{
+                    mx: { xs: 1.5, sm: 3 },
+                    borderBottom: '1px solid #e3e2ea',
+                    '& .MuiTab-root': { textTransform: 'none', fontWeight: 700, fontSize: '0.95rem' },
+                    '& .Mui-selected': { color: '#1f1d36 !important' },
+                    '& .MuiTabs-indicator': { backgroundColor: '#e8b417', height: 3 },
+                }}
+            >
+                <Tab value="general" label="General expenses" />
+                <Tab value="software" label="Software expenses" />
+            </Tabs>
+            {(opened.general || tab === 'general') && (
+                <Box sx={{ display: tab === 'general' ? 'block' : 'none' }}><ExtraExpensePage /></Box>
+            )}
+            {(opened.software || tab === 'software') && (
+                <Box sx={{ display: tab === 'software' ? 'block' : 'none', p: { xs: 1.5, sm: 3 } }}><SoftwareExpensesTab /></Box>
+            )}
+        </Box>
+    );
+};
+
+export default ExtraExpensesWithTabs;
