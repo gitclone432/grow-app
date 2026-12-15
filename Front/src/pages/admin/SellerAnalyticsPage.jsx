@@ -21,7 +21,9 @@ import {
   Chip,
   Card,
   CardContent,
-  Grid
+  Grid,
+  Tabs,
+  Tab
 } from '@mui/material';
 import { DatePicker } from '@mui/x-date-pickers/DatePicker';
 import { LocalizationProvider } from '@mui/x-date-pickers/LocalizationProvider';
@@ -33,6 +35,8 @@ import ShoppingCartIcon from '@mui/icons-material/ShoppingCart';
 import AttachMoneyIcon from '@mui/icons-material/AttachMoney';
 import AccountBalanceIcon from '@mui/icons-material/AccountBalance';
 import api from '../../lib/api';
+import SellerAnalyticsGraphs from '../../components/SellerAnalyticsGraphs.jsx';
+import SellerPerformanceRatiosTable from '../../components/SellerPerformanceRatiosTable.jsx';
 import { getTodayPtDateString } from '../../lib/pacificDate.js';
 
 const createEmptyDateFilter = () => ({ mode: 'none', single: '', from: '', to: '' });
@@ -120,6 +124,9 @@ export default function SellerAnalyticsPage() {
   
   const [analytics, setAnalytics] = useState([]);
   const [summary, setSummary] = useState(null);
+  const [activeTab, setActiveTab] = useState('overview'); // overview, ratios, graphs
+  // Range and grouping the loaded rows belong to
+  const [loadedQuery, setLoadedQuery] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
@@ -231,6 +238,7 @@ export default function SellerAnalyticsPage() {
       const { data } = await api.get('/ebay/seller-analytics', { params });
       setAnalytics(data.analytics || []);
       setSummary(data.summary || null);
+      setLoadedQuery({ groupBy, startDate, endDate });
     } catch (e) {
       setError(e?.response?.data?.error || 'Failed to load analytics');
       setAnalytics([]);
@@ -271,6 +279,20 @@ export default function SellerAnalyticsPage() {
     }
     return period;
   };
+
+  // Period picked in the filters (null while incomplete), for the Graphs tab
+  const graphRange = (() => {
+    if (groupBy === 'month') {
+      if (!selectedMonth) return null;
+      const [year, month] = selectedMonth.split('-').map(Number);
+      const lastDay = new Date(year, month, 0).getDate();
+      return { startDate: `${selectedMonth}-01`, endDate: `${selectedMonth}-${String(lastDay).padStart(2, '0')}` };
+    }
+    const { mode, single, from, to } = dateFilter;
+    if (mode === 'none') return null;
+    if (mode === 'single') return single ? { startDate: single, endDate: single } : null;
+    return from && to ? { startDate: from, endDate: to } : null;
+  })();
 
   return (
     <Box sx={{ p: 3, background: 'linear-gradient(135deg, #f0f9ff 0%, #ecfdf5 100%)' }}>
@@ -525,8 +547,21 @@ export default function SellerAnalyticsPage() {
         </Grid>
       )}
 
+      <Tabs value={activeTab} onChange={(_, value) => setActiveTab(value)} sx={{ mb: 2 }}>
+        <Tab value="overview" label="Overview" />
+        <Tab value="ratios" label="Performance Ratios" />
+        <Tab value="graphs" label="Graphs" />
+      </Tabs>
+
       {/* Analytics Table */}
-      {loading ? (
+      {activeTab === 'graphs' ? (
+        <SellerAnalyticsGraphs
+          range={graphRange}
+          groupBy={groupBy}
+          sellerId={selectedSeller}
+          marketplace={searchMarketplace}
+        />
+      ) : loading ? (
         <Box display="flex" justifyContent="center" py={4}>
           <CircularProgress />
         </Box>
@@ -536,6 +571,13 @@ export default function SellerAnalyticsPage() {
             ? 'No data found for the selected filters.'
             : 'Select a date range to view analytics.'}
         </Alert>
+      ) : activeTab === 'ratios' && loadedQuery ? (
+        <SellerPerformanceRatiosTable
+          analytics={analytics}
+          groupBy={loadedQuery.groupBy}
+          range={loadedQuery}
+          getGroupLabel={getGroupLabel}
+        />
       ) : (
         <TableContainer component={Paper} sx={{ maxHeight: 500, borderRadius: 2, boxShadow: theme => `0 8px 24px ${theme.palette.primary.main}10`, border: theme => `1px solid ${theme.palette.divider}` }}>
           <Table size="small" stickyHeader>
@@ -554,6 +596,7 @@ export default function SellerAnalyticsPage() {
                 <TableCell align="right" sx={{ fontWeight: 'bold', bgcolor: theme => theme.palette.success.main, color: 'white', position: 'sticky', top: 0, zIndex: 100 }}>Earnings</TableCell>
                 <TableCell align="right" sx={{ fontWeight: 'bold', bgcolor: theme => theme.palette.warning.main, color: 'white', position: 'sticky', top: 0, zIndex: 100 }}>TDS</TableCell>
                 <TableCell align="right" sx={{ fontWeight: 'bold', bgcolor: theme => theme.palette.warning.main, color: 'white', position: 'sticky', top: 0, zIndex: 100 }}>T.ID</TableCell>
+                <TableCell align="right" title="eBay US Promoted Listings Priority + Promoted Offsite ad fees (deducted from Profit)" sx={{ fontWeight: 'bold', bgcolor: theme => theme.palette.warning.main, color: 'white', position: 'sticky', top: 0, zIndex: 100 }}>Offsite &amp; Priority Ad Fees</TableCell>
                 <TableCell align="right" sx={{ fontWeight: 'bold', bgcolor: theme => theme.palette.info.main, color: 'white', position: 'sticky', top: 0, zIndex: 100 }}>P.Balance (INR)</TableCell>
                 <TableCell align="right" sx={{ fontWeight: 'bold', bgcolor: theme => theme.palette.success.main, color: 'white', position: 'sticky', top: 0, zIndex: 100 }}>A_total-inr</TableCell>
                 <TableCell align="right" sx={{ fontWeight: 'bold', bgcolor: theme => theme.palette.error.main, color: 'white', position: 'sticky', top: 0, zIndex: 100 }}>Credit Card Fees</TableCell>
@@ -590,6 +633,7 @@ export default function SellerAnalyticsPage() {
                   </TableCell>
                   <TableCell align="right">{formatCurrency(row.totalTds)}</TableCell>
                   <TableCell align="right">{formatCurrency(row.totalTid)}</TableCell>
+                  <TableCell align="right">{formatCurrency(row.totalPromoAdFees || 0)}</TableCell>
                   <TableCell align="right">
                     <Typography variant="body2" fontWeight="bold" color="info.main">
                       {formatINR(row.totalPBalanceINR)}
@@ -622,6 +666,7 @@ export default function SellerAnalyticsPage() {
                   totalEarnings: acc.totalEarnings + (row.totalEarnings || 0),
                   totalTds: acc.totalTds + (row.totalTds || 0),
                   totalTid: acc.totalTid + (row.totalTid || 0),
+                  totalPromoAdFees: acc.totalPromoAdFees + (row.totalPromoAdFees || 0),
                   totalPBalanceINR: acc.totalPBalanceINR + (row.totalPBalanceINR || 0),
                   totalAmazonCosts: acc.totalAmazonCosts + (row.totalAmazonCosts || 0),
                   totalCreditCardFees: acc.totalCreditCardFees + (row.totalCreditCardFees || 0),
@@ -629,7 +674,7 @@ export default function SellerAnalyticsPage() {
                 }), {
                   totalOrders: 0, totalSubtotal: 0, totalShipping: 0, totalSalesTax: 0,
                   totalDiscount: 0, totalTransactionFees: 0, totalAdFees: 0, totalEarnings: 0,
-                  totalTds: 0, totalTid: 0,
+                  totalTds: 0, totalTid: 0, totalPromoAdFees: 0,
                   totalPBalanceINR: 0, totalAmazonCosts: 0, totalCreditCardFees: 0, totalProfit: 0,
                 });
                 const cellSx = { fontWeight: 'bold', bgcolor: '#f5f5f5', borderTop: '2px solid #bdbdbd' };
@@ -646,6 +691,7 @@ export default function SellerAnalyticsPage() {
                     <TableCell align="right" sx={{ ...cellSx, color: 'success.main' }}>{formatCurrency(parseFloat(totals.totalEarnings.toFixed(2)))}</TableCell>
                     <TableCell align="right" sx={cellSx}>{formatCurrency(parseFloat(totals.totalTds.toFixed(2)))}</TableCell>
                     <TableCell align="right" sx={cellSx}>{formatCurrency(parseFloat(totals.totalTid.toFixed(2)))}</TableCell>
+                    <TableCell align="right" sx={cellSx}>{formatCurrency(parseFloat(totals.totalPromoAdFees.toFixed(2)))}</TableCell>
                     <TableCell align="right" sx={{ ...cellSx, color: 'info.main' }}>{formatINR(parseFloat(totals.totalPBalanceINR.toFixed(2)))}</TableCell>
                     <TableCell align="right" sx={cellSx}>{formatINR(parseFloat(totals.totalAmazonCosts.toFixed(2)))}</TableCell>
                     <TableCell align="right" sx={cellSx}>{formatINR(parseFloat(totals.totalCreditCardFees.toFixed(2)))}</TableCell>
