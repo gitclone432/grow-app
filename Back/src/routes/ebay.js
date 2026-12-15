@@ -55,7 +55,7 @@ import ChatAgent from '../models/ChatAgent.js';
 import MarketingViewCache from '../models/MarketingViewCache.js';
 import { getOrderQtyExcludedLegacyIdSet } from '../utils/orderQtyExcludeLegacyCache.js';
 import { enrichOrdersWithSupplierLinks, extractOrderSku } from '../utils/supplierLinkFromListings.js';
-import { buildSellerAnalyticsFromOrders } from '../utils/sellerAnalyticsFinancials.js';
+import { buildSellerAnalyticsFromOrders, applyPromoAdFeesToAnalytics } from '../utils/sellerAnalyticsFinancials.js';
 import {
   processEbayMessage,
   enrichThreadFromMyMessages,
@@ -22177,7 +22177,12 @@ router.get('/seller-analytics', requireAuth, requirePageAccess('SellerAnalytics'
       ].join(' '))
       .lean();
 
-    const analytics = await buildSellerAnalyticsFromOrders(orders, groupBy);
+    let analytics = await buildSellerAnalyticsFromOrders(orders, groupBy);
+
+    // eBay US Priority + Offsite ad fees (not on orders) — deducted from profit
+    if (!marketplace || marketplace === 'EBAY_US') {
+      analytics = await applyPromoAdFeesToAnalytics(analytics, { startDate, endDate, sellerId, groupBy });
+    }
 
     // Calculate overall summary
     const summary = analytics.reduce((acc, row) => {
