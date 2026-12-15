@@ -124,6 +124,7 @@ export const PAGE_DEFAULT_ROLES = {
   'Disputes': ['superadmin', 'fulfillmentadmin', 'hoc', 'compliancemanager'],
   'AccountHealth': ['superadmin', 'fulfillmentadmin', 'hoc', 'compliancemanager'],
   'BuyerMessages': ['superadmin', 'fulfillmentadmin', 'hoc', 'compliancemanager'],
+  'EbayMessages': ['superadmin', 'fulfillmentadmin', 'hoc', 'compliancemanager'],
   'ConversationManagement': ['superadmin', 'fulfillmentadmin', 'hoc', 'compliancemanager'],
   'AmazonAccounts': ['superadmin', 'fulfillmentadmin', 'hoc', 'compliancemanager'],
   'CreditCards': ['superadmin', 'fulfillmentadmin', 'hoc', 'compliancemanager'],
