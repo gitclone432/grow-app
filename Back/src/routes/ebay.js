@@ -11970,11 +11970,76 @@ router.patch('/cancellations/:cancelId/remark', requireAuth, requirePageAccess('
   }
 });
 
+// Remark and Reason(Issue) live on the Order, so load them for the orders that have a cancellation.
+async function loadCancellationOrderFields() {
+  const cancellations = await Cancellation.find({}, { orderId: 1, legacyOrderId: 1 }).lean();
+  const ids = [...new Set(cancellations.flatMap((c) => [c.orderId, c.legacyOrderId]).filter(Boolean))];
+  if (!ids.length) return [];
+  return Order.find(
+    { $or: [{ orderId: { $in: ids } }, { legacyOrderId: { $in: ids } }] },
+    { orderId: 1, legacyOrderId: 1, remark: 1, issueReason: 1 }
+  ).lean();
+}
+
+const CANCELLATION_FILTER_BLANK = '__none__';
+const normalizeFilterValue = (value) => String(value || '').trim().toLowerCase();
+
+// Matches ignoring case, because the same remark was saved with different capitals over time.
+function cancellationOrderFieldClause(orders, field, wanted) {
+  const isBlank = wanted === CANCELLATION_FILTER_BLANK;
+  const target = normalizeFilterValue(wanted);
+  const ids = new Set();
+  orders.forEach((order) => {
+    const value = normalizeFilterValue(order[field]);
+    if (isBlank ? value : value !== target) return;
+    if (order.orderId) ids.add(order.orderId);
+    if (order.legacyOrderId) ids.add(order.legacyOrderId);
+  });
+  const matched = { $or: [{ orderId: { $in: [...ids] } }, { legacyOrderId: { $in: [...ids] } }] };
+  if (!isBlank) return matched;
+
+  // A cancellation whose order is not stored also shows a blank remark/reason.
+  const known = [...new Set(orders.flatMap((o) => [o.orderId, o.legacyOrderId]).filter(Boolean))];
+  return { $or: [...matched.$or, { orderId: { $nin: known }, legacyOrderId: { $nin: known } }] };
+}
+
+// Values actually in use, for the Cancellation Search filter dropdowns.
+router.get('/stored-cancellations/filter-options', requireAuth, requirePageAccess('Disputes'), async (req, res) => {
+  try {
+    const [statuses, orders] = await Promise.all([
+      Cancellation.distinct('cancelStatus'),
+      loadCancellationOrderFields()
+    ]);
+    const distinctValues = (field) => {
+      const byKey = new Map();
+      orders.forEach((order) => {
+        const key = normalizeFilterValue(order[field]);
+        if (key && !byKey.has(key)) byKey.set(key, String(order[field]).trim());
+      });
+      return [...byKey.values()].sort((a, b) => a.localeCompare(b));
+    };
+    res.json({
+      statuses: statuses.filter(Boolean).sort(),
+      remarks: distinctValues('remark'),
+      issueReasons: distinctValues('issueReason')
+    });
+  } catch (err) {
+    console.error('[Stored Cancellations] Filter options error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.get('/stored-cancellations', requireAuth, requirePageAccess('Disputes'), async (req, res) => {
   try {
-    const { sellerId, status, state, orderId, startDate, endDate, soldDateFrom, soldDateTo, shipByDate, sortBy, sortDir } = req.query;
+    const { sellerId, status, state, orderId, startDate, endDate, soldDateFrom, soldDateTo, shipByDate, remark, issueReason, sortBy, sortDir } = req.query;
     const query = {};
     const andClauses = [];
+
+    if (remark || issueReason) {
+      const orderFields = await loadCancellationOrderFields();
+      if (remark) andClauses.push(cancellationOrderFieldClause(orderFields, 'remark', remark));
+      if (issueReason) andClauses.push(cancellationOrderFieldClause(orderFields, 'issueReason', issueReason));
+    }
 
     if (sellerId) query.seller = sellerId;
     if (status) query.cancelStatus = status;

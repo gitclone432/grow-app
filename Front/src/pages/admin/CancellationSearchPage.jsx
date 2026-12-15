@@ -640,6 +640,20 @@ const ShippingAddressCell = React.memo(function ShippingAddressCell({ row, expan
   );
 });
 
+const BLANK_FILTER = '__none__';
+const BASE_STATUSES = ['CANCEL_REQUESTED', 'CANCEL_PENDING', 'CANCEL_REJECTED', 'CANCEL_CLOSED'];
+
+// Joins name lists, keeping one entry when the same name differs only in capitals.
+function mergeFilterNames(...lists) {
+  const byKey = new Map();
+  lists.flat().forEach((name) => {
+    const clean = String(name || '').trim();
+    const key = clean.toLowerCase();
+    if (key && !byKey.has(key)) byKey.set(key, clean);
+  });
+  return [...byKey.values()];
+}
+
 export default function CancellationSearchPage({
   dateFilter: dateFilterProp,
   hideDateFilter = false,
@@ -655,6 +669,9 @@ export default function CancellationSearchPage({
   const [sellerFilter, setSellerFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [stateFilter, setStateFilter] = useState('');
+  const [remarkFilter, setRemarkFilter] = useState('');
+  const [issueReasonFilter, setIssueReasonFilter] = useState('');
+  const [filterOptions, setFilterOptions] = useState({ statuses: [], remarks: [], issueReasons: [] });
   const [orderIdFilter, setOrderIdFilter] = useState('');
   const [dateSoldInput, setDateSoldInput] = useState(EMPTY_DATE_SOLD_FILTER);
   const [dateSoldFilter, setDateSoldFilter] = useState(EMPTY_DATE_SOLD_FILTER);
@@ -684,6 +701,36 @@ export default function CancellationSearchPage({
   useEffect(() => {
     reloadIssueReasonOptions();
   }, [reloadIssueReasonOptions]);
+
+  const loadFilterOptions = useCallback(async () => {
+    try {
+      const { data } = await api.get('/ebay/stored-cancellations/filter-options');
+      setFilterOptions({
+        statuses: data?.statuses || [],
+        remarks: data?.remarks || [],
+        issueReasons: data?.issueReasons || [],
+      });
+    } catch (err) {
+      console.error('Failed to load cancellation filter options:', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadFilterOptions();
+  }, [loadFilterOptions]);
+
+  const statusNames = useMemo(
+    () => mergeFilterNames(BASE_STATUSES, filterOptions.statuses),
+    [filterOptions.statuses]
+  );
+  const remarkNames = useMemo(
+    () => mergeFilterNames(remarkTemplates.map((t) => t.name), filterOptions.remarks),
+    [remarkTemplates, filterOptions.remarks]
+  );
+  const issueReasonNames = useMemo(
+    () => mergeFilterNames(issueReasonOptions.map((o) => o.name), filterOptions.issueReasons),
+    [issueReasonOptions, filterOptions.issueReasons]
+  );
 
   const updateIssueReason = async (row, value) => {
     if (!row.orderDbId) {
@@ -794,6 +841,8 @@ export default function CancellationSearchPage({
     if (sellerIdOverride) params.sellerId = sellerIdOverride;
     if (statusFilter) params.status = statusFilter;
     if (stateFilter) params.state = stateFilter;
+    if (remarkFilter) params.remark = remarkFilter;
+    if (issueReasonFilter) params.issueReason = issueReasonFilter;
     if (orderIdFilter) params.orderId = orderIdFilter;
     if (shipByDateFilter) params.shipByDate = shipByDateFilter;
 
@@ -820,9 +869,11 @@ export default function CancellationSearchPage({
     dateSoldFilter.mode,
     dateSoldFilter.single,
     dateSoldFilter.to,
+    issueReasonFilter,
     limit,
     orderIdFilter,
     page,
+    remarkFilter,
     sellerFilter,
     shipByDateFilter,
     sortBy,
@@ -847,11 +898,11 @@ export default function CancellationSearchPage({
     loadStored();
     // shipByDateFilter and dateSoldFilter are intentionally decoupled from
     // their draft controls — they only change when Search is clicked.
-  }, [dateFilter, sellerFilter, statusFilter, stateFilter, orderIdFilter, dateSoldFilter, shipByDateFilter, page, sortBy, sortDir]);
+  }, [dateFilter, sellerFilter, statusFilter, stateFilter, remarkFilter, issueReasonFilter, orderIdFilter, dateSoldFilter, shipByDateFilter, page, sortBy, sortDir]);
 
   useEffect(() => {
     setPage(1);
-  }, [dateFilter, sellerFilter, statusFilter, stateFilter, orderIdFilter, dateSoldFilter, shipByDateFilter, sortBy, sortDir]);
+  }, [dateFilter, sellerFilter, statusFilter, stateFilter, remarkFilter, issueReasonFilter, orderIdFilter, dateSoldFilter, shipByDateFilter, sortBy, sortDir]);
 
   function handleSearchFilters() {
     setShipByDateFilter(shipByDateInput);
@@ -988,6 +1039,7 @@ export default function CancellationSearchPage({
         severity: errCount && newCount + updatedCount === 0 ? 'error' : errCount ? 'warning' : 'success',
         message: `Cancellations synced — ${newCount} new, ${updatedCount} updated${errPreview}`,
       });
+      loadFilterOptions();
       // Clear seller filter so newly synced rows are visible across all sellers
       setSellerFilter('');
       setPage(1);
@@ -1574,10 +1626,9 @@ export default function CancellationSearchPage({
               label="Status"
             >
               <MenuItem value="">All Statuses</MenuItem>
-              <MenuItem value="CANCEL_REQUESTED">CANCEL_REQUESTED</MenuItem>
-              <MenuItem value="CANCEL_PENDING">CANCEL_PENDING</MenuItem>
-              <MenuItem value="CANCEL_REJECTED">CANCEL_REJECTED</MenuItem>
-              <MenuItem value="CANCEL_CLOSED">CANCEL_CLOSED</MenuItem>
+              {statusNames.map((name) => (
+                <MenuItem key={name} value={name}>{name}</MenuItem>
+              ))}
             </Select>
           </FormControl>
 
@@ -1592,6 +1643,36 @@ export default function CancellationSearchPage({
               <MenuItem value="INITIAL">INITIAL</MenuItem>
               <MenuItem value="CLOSED">CLOSED</MenuItem>
               <MenuItem value="APPROVAL_PENDING">APPROVAL_PENDING</MenuItem>
+            </Select>
+          </FormControl>
+
+          <FormControl size="small" sx={{ minWidth: 170, maxWidth: 260 }}>
+            <InputLabel>Remark</InputLabel>
+            <Select
+              value={remarkFilter}
+              onChange={(e) => setRemarkFilter(e.target.value)}
+              label="Remark"
+            >
+              <MenuItem value="">All</MenuItem>
+              <MenuItem value={BLANK_FILTER}>No remark</MenuItem>
+              {remarkNames.map((name) => (
+                <MenuItem key={name} value={name}>{name}</MenuItem>
+              ))}
+            </Select>
+          </FormControl>
+
+          <FormControl size="small" sx={{ minWidth: 170, maxWidth: 260 }}>
+            <InputLabel>Reason (Issue)</InputLabel>
+            <Select
+              value={issueReasonFilter}
+              onChange={(e) => setIssueReasonFilter(e.target.value)}
+              label="Reason (Issue)"
+            >
+              <MenuItem value="">All</MenuItem>
+              <MenuItem value={BLANK_FILTER}>No reason</MenuItem>
+              {issueReasonNames.map((name) => (
+                <MenuItem key={name} value={name}>{name}</MenuItem>
+              ))}
             </Select>
           </FormControl>
 
@@ -1718,7 +1799,7 @@ export default function CancellationSearchPage({
             <DialogTitle>Download CSV by Date</DialogTitle>
             <DialogContent>
               <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-                Downloads all cancellations requested in the chosen dates, using the current seller, status, state and order filters.
+                Downloads all cancellations requested in the chosen dates, using the current seller, status, state, remark, reason and order filters.
               </Typography>
               <Stack direction="row" spacing={2}>
                 <TextField
