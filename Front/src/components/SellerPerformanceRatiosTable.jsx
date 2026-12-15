@@ -36,7 +36,7 @@ const percent = (a, b) => (b > 0 ? (a / b) * 100 : null);
 
 const SUM_FIELDS = [
   'totalOrders', 'totalSubtotal', 'totalSubtotalINR', 'totalDiscount', 'totalAdFees',
-  'totalPromoAdFees', 'totalAmazonCosts', 'totalProfit',
+  'totalPromoAdFees', 'totalAmazonCosts', 'totalCreditCardFees', 'totalProfit',
 ];
 
 const formatPercent = (v) => `${v.toFixed(2)}%`;
@@ -92,8 +92,8 @@ const COLUMNS = [
   },
   {
     label: 'Avg COG / Day (INR)',
-    formula: 'A_total-inr ÷ number of days in the period',
-    value: (r) => divide(r.totalAmazonCosts, r.days),
+    formula: '(A_total-inr + CC Fees) ÷ number of days in the period',
+    value: (r) => divide(r.totalAmazonCosts + r.totalCreditCardFees, r.days),
     format: formatInr,
     color: 'warning.main',
   },
