@@ -69,6 +69,7 @@ import {
   withCurrentRemark,
 } from '../../constants/remarkTemplates';
 import ChatModal from '../../components/ChatModal';
+import { PriorMessageBadge, PriorMessageSummary, priorMessageCsvColumns, priorMessageLabel } from '../../components/PriorMessageStatus';
 import RemarkUpdatedInfo, { remarkAuditFrom } from '../../components/RemarkUpdatedInfo';
 
 const headerSx = {
@@ -388,6 +389,7 @@ const AutoSaveSelect = React.memo(function AutoSaveSelect({ value, options, onSa
 const SORT_COLUMNS = [
   { id: 'seller', label: 'Seller' },
   { id: 'created', label: 'Created (PT)' },
+  { id: 'priorMessage', label: 'Messaged before' },
   { id: 'dateSold', label: 'Date Sold (PT)' },
   { id: 'responseDue', label: 'Due (PT)' },
   { id: 'source', label: 'Issue' },
@@ -1491,7 +1493,12 @@ function dateNumeric(value) {
   return Number.isNaN(t) ? null : t;
 }
 
-function sortValue(row, column) {
+/** Key of a row in the prior-message results. */
+function priorMessageKey(row) {
+  return `${row.source}:${row._id}`;
+}
+
+function sortValue(row, column, priorResults) {
   const tracking = getShipmentTracking(row);
   switch (column) {
     case 'source': return sourceChipProps(row.source).label;
@@ -1513,6 +1520,7 @@ function sortValue(row, column) {
     case 'estimateFrom': return dateNumeric(tracking.estimateFromDate);
     case 'trackingUrl': return tracking.trackingURL || '';
     case 'created': return dateNumeric(row.creationDate);
+    case 'priorMessage': return priorMessageLabel(priorResults?.[priorMessageKey(row)]);
     case 'dateSold': return dateNumeric(rowDateSold(row));
     case 'responseDue': return dateNumeric(rowDueDate(row));
     default: return '';
@@ -1523,9 +1531,9 @@ function isEmptySortValue(value) {
   return value == null || value === '' || value === '—';
 }
 
-function compareRows(a, b, column, dir) {
-  const av = sortValue(a, column);
-  const bv = sortValue(b, column);
+function compareRows(a, b, column, dir, priorResults) {
+  const av = sortValue(a, column, priorResults);
+  const bv = sortValue(b, column, priorResults);
   if (isEmptySortValue(av) && isEmptySortValue(bv)) return 0;
   if (isEmptySortValue(av)) return 1;
   if (isEmptySortValue(bv)) return -1;
@@ -1881,6 +1889,9 @@ export default function InrApiPage({
   const [marketplaceFilter, setMarketplaceFilter] = useState('');
   const [sourceFilter, setSourceFilter] = useState('');
   const [workflowFilter, setWorkflowFilter] = useState('');
+  const [priorMessageFilter, setPriorMessageFilter] = useState('');
+  const [priorMessageLoad, setPriorMessageLoad] = useState(0); // bumped per table load; row edits must not re-run the check
+  const [priorMessages, setPriorMessages] = useState({ results: {}, loading: false, error: '' });
   const [outcomeFilter, setOutcomeFilter] = useState('');
   const [idSearch, setIdSearch] = useState('');
   const [dateSoldFilter, setDateSoldFilter] = useState(EMPTY_DATE_SOLD_FILTER);
@@ -1910,7 +1921,7 @@ export default function InrApiPage({
   const itemImagesRef = useRef(itemImages);
   itemImagesRef.current = itemImages;
 
-  const rows = useMemo(() => {
+  const rowsBeforePriorFilter = useMemo(() => {
     const combined = [
       ...mergeInquiryAndCaseRows(tagRows(inquiries, 'inquiry'), tagRows(cases, 'case')),
       ...(Array.isArray(disputes) ? disputes.map(normalizePaymentDispute) : []),
@@ -1926,8 +1937,42 @@ export default function InrApiPage({
       if (!matchesDateSoldFilter(row, dateSoldFilter)) return false;
       return true;
     });
-    return filtered.sort((a, b) => compareRows(a, b, sortBy, sortDir));
-  }, [inquiries, cases, disputes, sourceFilter, marketplaceFilter, workflowFilter, outcomeFilter, statusFilter, typeFilter, idSearch, dateSoldFilter, sortBy, sortDir]);
+    return filtered.sort((a, b) => compareRows(a, b, sortBy, sortDir, priorMessages.results));
+  }, [inquiries, cases, disputes, sourceFilter, marketplaceFilter, workflowFilter, outcomeFilter, statusFilter, typeFilter, idSearch, dateSoldFilter, sortBy, sortDir, priorMessages.results]);
+
+  const priorMessageRowResults = useMemo(
+    () => rowsBeforePriorFilter.map((row) => priorMessages.results[priorMessageKey(row)]).filter(Boolean),
+    [rowsBeforePriorFilter, priorMessages.results]
+  );
+
+  const rows = useMemo(
+    () => (priorMessageFilter
+      ? rowsBeforePriorFilter.filter((row) => priorMessages.results[priorMessageKey(row)]?.status === priorMessageFilter)
+      : rowsBeforePriorFilter),
+    [rowsBeforePriorFilter, priorMessages.results, priorMessageFilter]
+  );
+
+  // Separate from the table load, so a slow or failed check never blocks the rows
+  useEffect(() => {
+    const records = [['inquiry', inquiries], ['case', cases], ['dispute', disputes]]
+      .flatMap(([source, list]) => (list || []).map((row) => ({ source, id: row._id })));
+    if (!records.length) {
+      setPriorMessages({ results: {}, loading: false, error: '' });
+      return undefined;
+    }
+    let cancelled = false;
+    setPriorMessages((prev) => ({ ...prev, loading: true, error: '' }));
+    api.post('/ebay/prior-buyer-messages', { records }, { timeout: 60000 })
+      .then(({ data }) => {
+        if (!cancelled) setPriorMessages({ results: data.results || {}, loading: false, error: '' });
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        console.error('Prior message check failed:', e);
+        setPriorMessages({ results: {}, loading: false, error: 'Message check failed. Reload the page to retry.' });
+      });
+    return () => { cancelled = true; };
+  }, [priorMessageLoad]);
 
   const totalPages = useMemo(
     () => Math.max(1, Math.ceil(rows.length / ROWS_PER_PAGE)),
@@ -1977,7 +2022,7 @@ export default function InrApiPage({
 
   useEffect(() => {
     setPage(1);
-  }, [sourceFilter, marketplaceFilter, workflowFilter, outcomeFilter, statusFilter, typeFilter, idSearch, dateSoldFilter, sortBy, sortDir, sellerFilter]);
+  }, [sourceFilter, marketplaceFilter, workflowFilter, outcomeFilter, statusFilter, typeFilter, idSearch, dateSoldFilter, sortBy, sortDir, sellerFilter, priorMessageFilter]);
 
   useEffect(() => {
     if (page > totalPages) {
@@ -2145,6 +2190,7 @@ export default function InrApiPage({
       errors.push(disputeRes.reason?.response?.data?.error || disputeRes.reason?.message || 'Payment dispute load failed');
     }
     setError(errors.join(' '));
+    setPriorMessageLoad((n) => n + 1);
     setLoading(false);
   }
 
@@ -2160,6 +2206,7 @@ export default function InrApiPage({
       'Buyer': 'buyerUsername',
       'Item': 'itemTitle',
       'Created': (r) => formatDate(r.creationDate) || '-',
+      ...priorMessageCsvColumns((r) => priorMessages.results[priorMessageKey(r)]),
       'Outcome': rowOutcome,
       'Notes': 'notes',
     });
@@ -2620,7 +2667,7 @@ export default function InrApiPage({
   }, [inquiries, cases]);
 
   const hasActiveFilters = Boolean(
-    sellerFilter || statusFilter || typeFilter || marketplaceFilter || sourceFilter || workflowFilter || outcomeFilter || idSearch.trim() || hasActiveDateSoldFilter(dateSoldFilter)
+    sellerFilter || statusFilter || typeFilter || marketplaceFilter || sourceFilter || workflowFilter || outcomeFilter || priorMessageFilter || idSearch.trim() || hasActiveDateSoldFilter(dateSoldFilter)
   );
 
   function clearFilters() {
@@ -2630,6 +2677,7 @@ export default function InrApiPage({
     setMarketplaceFilter('');
     setSourceFilter('');
     setWorkflowFilter('');
+    setPriorMessageFilter('');
     setOutcomeFilter('');
     setIdSearch('');
     setDateSoldFilter(EMPTY_DATE_SOLD_FILTER);
@@ -2702,7 +2750,7 @@ export default function InrApiPage({
             size="small"
             startIcon={<DownloadIcon />}
             onClick={handleExportCSV}
-            disabled={loading || fetching || rows.length === 0}
+            disabled={loading || fetching || priorMessages.loading || rows.length === 0}
             sx={yellowOutlinedButtonSx}
           >
             CSV ({rows.length})
@@ -2878,6 +2926,14 @@ export default function InrApiPage({
         </Stack>
       </Stack>
 
+      <PriorMessageSummary
+        results={priorMessageRowResults}
+        loading={priorMessages.loading}
+        error={priorMessages.error}
+        value={priorMessageFilter}
+        onChange={setPriorMessageFilter}
+      />
+
       {error ? <Alert severity="error" sx={{ mb: 1.5 }}>{error}</Alert> : null}
 
       {loading ? (
@@ -2937,6 +2993,18 @@ export default function InrApiPage({
                   </TableCell>
                   <TableCell sx={denseCellSx}>
                     <DateStack value={row.creationDate} />
+                  </TableCell>
+                  <TableCell sx={denseCellSx}>
+                    <PriorMessageBadge
+                      result={priorMessages.results[priorMessageKey(row)]}
+                      loading={priorMessages.loading}
+                      source={row.source}
+                      id={row._id}
+                      onVerified={(result) => setPriorMessages((prev) => ({
+                        ...prev,
+                        results: { ...prev.results, [priorMessageKey(row)]: result },
+                      }))}
+                    />
                   </TableCell>
                   <TableCell sx={denseCellSx}>
                     <DateStack value={rowDateSold(row)} />
