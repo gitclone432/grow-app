@@ -57,6 +57,7 @@ import { downloadCSV, prepareCSVData } from '../../utils/csvExport';
 import { fetchAllPages } from '../../lib/fetchAllPages';
 import ColumnSelector from '../../components/ColumnSelector';
 import ChatModal from '../../components/ChatModal';
+import { PriorMessageBadge, PriorMessageSummary, priorMessageCsvColumns } from '../../components/PriorMessageStatus';
 import { findRemarkTemplateText, resolveItemTitle, loadRemarkTemplates, remarkOptionsFromTemplates, withCurrentRemark } from '../../constants/remarkTemplates';
 import AttachFileIcon from '@mui/icons-material/AttachFile';
 import InfoIcon from '@mui/icons-material/Info';
@@ -348,6 +349,10 @@ function buildReturnCsvData(items, columns) {
   columns
     .filter((column) => column.id !== 'action')
     .forEach((column) => {
+      if (column.id === 'priorMessage') {
+        Object.assign(fieldMapping, priorMessageCsvColumns((row) => row.priorMessageResult));
+        return;
+      }
       const config = RETURN_EXPORT_COLUMNS[column.id];
       if (!config) return;
       fieldMapping[config.header] = config.value;
@@ -361,6 +366,7 @@ function buildReturnCsvData(items, columns) {
     orderIdFilter,
     dueFilter,
     responseDueDateFilter,
+    priorMessageFilter,
     dateFilter,
     page,
     limit,
@@ -373,6 +379,7 @@ function buildReturnCsvData(items, columns) {
     if (orderIdFilter) params.orderId = orderIdFilter;
     if (dueFilter === 'due') params.urgentOnly = 'true';
     if (responseDueDateFilter) params.responseDueDate = responseDueDateFilter;
+    if (priorMessageFilter) params.priorMessage = priorMessageFilter;
 
     if (dateFilter?.mode === 'single' && dateFilter.single) {
       params.startDate = dateFilter.single;
@@ -671,12 +678,16 @@ export default function ReturnPostOrderPage({
     { id: 'marketplaceId', label: 'marketplaceId' },
     { id: 'transactionDate', label: 'transactionDate' },
     { id: 'created', label: 'creationDate' },
+    { id: 'priorMessage', label: 'Messaged Before Opening' },
     { id: 'responseDue', label: 'Response Due (PST)' },
     { id: 'remark', label: 'Remark' },
     { id: 'worksheetStatus', label: 'Worksheet Status' },
     { id: 'action', label: 'Action' },
   ];
   const [visibleColumns, setVisibleColumns] = useState(ALL_COLUMNS.map((c) => c.id));
+  const [priorMessageFilter, setPriorMessageFilter] = useState('');
+  const [priorMessages, setPriorMessages] = useState({ results: {}, loading: false, error: '' });
+  const priorMessageRequest = useRef(0);
   const [remarkTemplates, setRemarkTemplates] = useState([]);
   const [pendingRemarkUpdate, setPendingRemarkUpdate] = useState(null);
   const [editableRemarkMessage, setEditableRemarkMessage] = useState('');
@@ -721,11 +732,36 @@ export default function ReturnPostOrderPage({
 
   useEffect(() => {
     loadStored();
-  }, [dateFilter, sellerFilter, statusFilter, orderIdFilter, dueFilter, responseDueDateFilter, page]);
+  }, [dateFilter, sellerFilter, statusFilter, orderIdFilter, dueFilter, responseDueDateFilter, priorMessageFilter, page]);
+
+  // Separate from the table load, so a slow or failed check never blocks the rows
+  async function loadPriorMessages() {
+    priorMessageRequest.current += 1;
+    const request = priorMessageRequest.current;
+    setPriorMessages((prev) => ({ ...prev, loading: true, error: '' }));
+    try {
+      const params = buildStoredReturnParams({
+        sellerFilter, statusFilter, orderIdFilter, dueFilter, responseDueDateFilter, dateFilter,
+      });
+      const { data } = await api.get('/ebay/stored-returns/prior-messages', { params, timeout: 60000 });
+      if (request !== priorMessageRequest.current) return;
+      setPriorMessages({ results: data.results || {}, loading: false, error: '' });
+    } catch (e) {
+      if (request !== priorMessageRequest.current) return;
+      console.error('Prior message check failed:', e);
+      setPriorMessages({ results: {}, loading: false, error: 'Message check failed. Click Refresh to retry.' });
+    }
+  }
+
+  useEffect(() => {
+    setPriorMessages((prev) => ({ ...prev, loading: true, error: '' }));
+    const timer = setTimeout(loadPriorMessages, 400); // the order ID filter changes on every keystroke
+    return () => clearTimeout(timer);
+  }, [dateFilter, sellerFilter, statusFilter, orderIdFilter, dueFilter, responseDueDateFilter]);
 
   useEffect(() => {
     setPage(1);
-  }, [dateFilter.mode, dateFilter.single, dateFilter.from, dateFilter.to, sellerFilter, statusFilter, orderIdFilter, dueFilter, responseDueDateFilter]);
+  }, [dateFilter.mode, dateFilter.single, dateFilter.from, dateFilter.to, sellerFilter, statusFilter, orderIdFilter, dueFilter, responseDueDateFilter, priorMessageFilter]);
 
   async function loadStored() {
     setLoading(true);
@@ -737,6 +773,7 @@ export default function ReturnPostOrderPage({
         orderIdFilter,
         dueFilter,
         responseDueDateFilter,
+        priorMessageFilter,
         dateFilter,
         page,
         limit,
@@ -772,6 +809,7 @@ export default function ReturnPostOrderPage({
           orderIdFilter,
           dueFilter,
           responseDueDateFilter,
+          priorMessageFilter,
           dateFilter,
         });
         exportRows = await fetchAllPages('/ebay/stored-returns', params, {
@@ -787,7 +825,10 @@ export default function ReturnPostOrderPage({
         return;
       }
 
-      const csvData = buildReturnCsvData(exportRows, ALL_COLUMNS);
+      const csvData = buildReturnCsvData(
+        exportRows.map((row) => ({ ...row, priorMessageResult: priorMessages.results[row._id] })),
+        ALL_COLUMNS
+      );
       downloadCSV(csvData, exportSource === 'all' ? 'Return_PostOrder_API_All' : 'Return_PostOrder_API');
       setExportDialogOpen(false);
       setSnackbar({
@@ -864,6 +905,7 @@ export default function ReturnPostOrderPage({
           : `Synced ${newCount} new, ${updatedCount} updated${errCount ? ` (${errCount} seller error(s))` : ''}; details checked ${checked}, updated ${updated}${failed ? `, failed ${failed}` : ''}`,
       });
       await loadStored();
+      loadPriorMessages();
     } catch (e) {
       const msg = e.code === 'ECONNABORTED'
         ? 'Fetch timed out. Try again or use Refresh to reload stored rows.'
@@ -1644,7 +1686,7 @@ export default function ReturnPostOrderPage({
             variant="outlined"
             sx={yellowOutlinedButtonSx}
             startIcon={<RefreshIcon />}
-            onClick={loadStored}
+            onClick={() => { loadStored(); loadPriorMessages(); }}
             disabled={loading}
           >
             Refresh
@@ -1671,6 +1713,14 @@ export default function ReturnPostOrderPage({
           />
         </Stack>
       </Stack>
+
+      <PriorMessageSummary
+        results={Object.values(priorMessages.results)}
+        loading={priorMessages.loading}
+        error={priorMessages.error}
+        value={priorMessageFilter}
+        onChange={setPriorMessageFilter}
+      />
 
       {!hideDateFilter && (
         <Alert severity="info" sx={{ mb: 1.5 }}>
@@ -1716,6 +1766,7 @@ export default function ReturnPostOrderPage({
                 {visibleColumns.includes('marketplaceId') && <TableCell sx={headerSx}>marketplaceId</TableCell>}
                 {visibleColumns.includes('transactionDate') && <TableCell sx={headerSx}>transactionDate</TableCell>}
                 {visibleColumns.includes('created') && <TableCell sx={headerSx}>creationDate</TableCell>}
+                {visibleColumns.includes('priorMessage') && <TableCell sx={headerSx}>Messaged Before Opening</TableCell>}
                 {visibleColumns.includes('responseDue') && <TableCell sx={headerSx}>Response Due (PST)</TableCell>}
                 {visibleColumns.includes('remark') && <TableCell sx={headerSx}>Remark</TableCell>}
                 {visibleColumns.includes('worksheetStatus') && <TableCell sx={headerSx}>Worksheet Status</TableCell>}
@@ -1890,6 +1941,20 @@ export default function ReturnPostOrderPage({
                     )}
                     {visibleColumns.includes('created') && (
                       <TableCell>{formatDate(row.creationDate)}</TableCell>
+                    )}
+                    {visibleColumns.includes('priorMessage') && (
+                      <TableCell>
+                        <PriorMessageBadge
+                          result={priorMessages.results[row._id]}
+                          loading={priorMessages.loading}
+                          source="return"
+                          id={row._id}
+                          onVerified={(result) => {
+                            setPriorMessages((prev) => ({ ...prev, results: { ...prev.results, [row._id]: result } }));
+                            if (priorMessageFilter) loadStored(); // the row may no longer match the filter
+                          }}
+                        />
+                      </TableCell>
                     )}
                     {visibleColumns.includes('responseDue') && (
                       <TableCell>
@@ -2082,10 +2147,10 @@ export default function ReturnPostOrderPage({
           <Button
             variant="contained"
             onClick={handleExportCsv}
-            disabled={exportLoading}
+            disabled={exportLoading || priorMessages.loading}
             startIcon={exportLoading ? <CircularProgress size={16} color="inherit" /> : <DownloadIcon />}
           >
-            {exportLoading ? 'Exporting...' : 'Export CSV'}
+            {exportLoading ? 'Exporting...' : priorMessages.loading ? 'Checking messages...' : 'Export CSV'}
           </Button>
         </DialogActions>
       </Dialog>

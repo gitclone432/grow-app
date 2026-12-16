@@ -136,6 +136,7 @@ import {
   getOrderTotalAmount
 } from '../utils/exchangeRateUtils.js';
 import { enrichNewOrderData } from '../utils/ebayStoreOrderSettings.js';
+import { getPriorMessageResults, setManualPriorMessage } from '../utils/priorBuyerMessage.js';
 import {
   processPendingPolicyMessagesIfEnabled,
 } from '../utils/policyMessageSettings.js';
@@ -12260,57 +12261,119 @@ router.get('/stored-cancellations', requireAuth, requirePageAccess('Disputes'), 
 
 // Get stored returns from database
 
-router.get('/stored-returns', async (req, res) => {
-  const { sellerId, status, reason, orderId, startDate, endDate, urgentOnly, responseDueDate, page = 1, limit = 50 } = req.query;
+/** Mongo filter for the stored returns list, shared by the list and its prior-message check. */
+function buildStoredReturnsQuery({ sellerId, status, reason, orderId, startDate, endDate, urgentOnly, responseDueDate }) {
+  let query = {};
+  if (sellerId) query.seller = sellerId;
+  if (status) query.returnStatus = status;
+  // Support multiple reasons (comma-separated) with OR logic using $in
+  if (reason) {
+    const reasons = reason.split(',').map(r => r.trim()).filter(r => r);
+    if (reasons.length === 1) {
+      query.returnReason = reasons[0];
+    } else if (reasons.length > 1) {
+      query.returnReason = { $in: reasons };
+    }
+  }
+  
+  // Order ID filter - search orderId field
+  if (orderId) {
+    query.orderId = new RegExp(orderId, 'i');
+  }
 
+  // Date range filter on creationDate using PT timezone-aware parsing
+  // IMPORTANT: Filter by Return's creationDate (when return was initiated), NOT Order's transaction date
+  if (startDate || endDate) {
+    query.creationDate = {};
+    if (startDate) query.creationDate.$gte = getPTDayBoundsUTC(startDate).start;
+    if (endDate) query.creationDate.$lte = getPTDayBoundsUTC(endDate).end;
+  }
+
+  // Urgent filter - response due within next 2 days (48 hours), excluding overdue
+  // Matches the isResponseUrgent logic from frontend that displays URGENT badge
+  if (urgentOnly === 'true') {
+    const now = new Date();
+    const in48Hours = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
+    // Show entries where response is due between now and 48 hours from now (NOT including overdue)
+    query.responseDate = {
+      $gt: now,           // Greater than now (exclude overdue)
+      $lte: in48Hours     // Within next 48 hours
+    };
+    // Exclude CLOSED returns since they don't show urgent indicator
+    query.returnStatus = { $ne: 'CLOSED' };
+  }
+
+  // Response due date filter - filter by a single day for response due date
+  if (responseDueDate) {
+    const { start, end } = getPTDayBoundsUTC(responseDueDate);
+    query.responseDate = {
+      $gte: start,
+      $lte: end
+    };
+  }
+
+  return query;
+}
+
+async function getPriorMessagesForReturns(query) {
+  const returns = await Return.find(query).select('_id').lean();
+  const results = await getPriorMessageResults(
+    mongoose.connection.db,
+    returns.map((r) => ({ source: 'return', id: r._id }))
+  );
+  return Object.fromEntries(Object.entries(results).map(([key, value]) => [key.slice('return:'.length), value]));
+}
+
+// Read-only: did the buyer message us before opening each return? Takes the same filters as /stored-returns.
+router.get('/stored-returns/prior-messages', requireAuth, requirePageAccess('Disputes'), async (req, res) => {
   try {
-    let query = {};
-    if (sellerId) query.seller = sellerId;
-    if (status) query.returnStatus = status;
-    // Support multiple reasons (comma-separated) with OR logic using $in
-    if (reason) {
-      const reasons = reason.split(',').map(r => r.trim()).filter(r => r);
-      if (reasons.length === 1) {
-        query.returnReason = reasons[0];
-      } else if (reasons.length > 1) {
-        query.returnReason = { $in: reasons };
-      }
-    }
-    
-    // Order ID filter - search orderId field
-    if (orderId) {
-      query.orderId = new RegExp(orderId, 'i');
-    }
+    res.json({ results: await getPriorMessagesForReturns(buildStoredReturnsQuery(req.query)) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
-    // Date range filter on creationDate using PT timezone-aware parsing
-    // IMPORTANT: Filter by Return's creationDate (when return was initiated), NOT Order's transaction date
-    if (startDate || endDate) {
-      query.creationDate = {};
-      if (startDate) query.creationDate.$gte = getPTDayBoundsUTC(startDate).start;
-      if (endDate) query.creationDate.$lte = getPTDayBoundsUTC(endDate).end;
-    }
+// Read-only: same check for INR API rows. Body: { records: [{ source: 'inquiry'|'case'|'dispute', id }] }
+router.post('/prior-buyer-messages', requireAuth, requirePageAccess('Disputes'), async (req, res) => {
+  const records = req.body?.records;
+  if (!Array.isArray(records) || records.length > 2000) {
+    return res.status(400).json({ error: 'records must be an array of at most 2000 items' });
+  }
+  try {
+    res.json({ results: await getPriorMessageResults(mongoose.connection.db, records) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
-    // Urgent filter - response due within next 2 days (48 hours), excluding overdue
-    // Matches the isResponseUrgent logic from frontend that displays URGENT badge
-    if (urgentOnly === 'true') {
-      const now = new Date();
-      const in48Hours = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
-      // Show entries where response is due between now and 48 hours from now (NOT including overdue)
-      query.responseDate = {
-        $gt: now,           // Greater than now (exclude overdue)
-        $lte: in48Hours     // Within next 48 hours
-      };
-      // Exclude CLOSED returns since they don't show urgent indicator
-      query.returnStatus = { $ne: 'CLOSED' };
-    }
+// Manual answer for a case, replacing the system's. Body: { source, id, status }; status null removes the answer.
+router.put('/prior-buyer-messages/manual', requireAuth, requirePageAccess('Disputes'), async (req, res) => {
+  const { source, id, status } = req.body || {};
+  if (
+    !['return', 'inquiry', 'case', 'dispute'].includes(source)
+    || typeof id !== 'string' || !/^[a-f\d]{24}$/i.test(id)
+    || ![null, 'MESSAGED_FIRST', 'NO_PRIOR_MESSAGE'].includes(status)
+  ) {
+    return res.status(400).json({ error: 'Invalid source, id or status' });
+  }
+  try {
+    const user = await User.findById(req.user.userId).select('username').lean();
+    const result = await setManualPriorMessage(mongoose.connection.db, {
+      source, id: id.toLowerCase(), status, userId: req.user.userId, username: user?.username || '',
+    });
+    if (!result) return res.status(404).json({ error: 'Case not found' });
+    res.json({ result });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
-    // Response due date filter - filter by a single day for response due date
-    if (responseDueDate) {
-      const { start, end } = getPTDayBoundsUTC(responseDueDate);
-      query.responseDate = {
-        $gte: start,
-        $lte: end
-      };
+router.get('/stored-returns', async (req, res) => {
+  try {
+    const query = buildStoredReturnsQuery(req.query);
+    if (req.query.priorMessage) {
+      const results = await getPriorMessagesForReturns(query);
+      query._id = { $in: Object.keys(results).filter((id) => results[id].status === req.query.priorMessage) };
     }
 
     const { page: pageNum, limit: limitNum, skip } = parsePagination(req.query);

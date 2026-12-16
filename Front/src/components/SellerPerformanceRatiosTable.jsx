@@ -61,8 +61,8 @@ const COLUMNS = [
   },
   {
     label: 'ROI on COGS %',
-    formula: 'Profit (INR) ÷ A_total-inr × 100',
-    value: (r) => percent(r.totalProfit, r.totalAmazonCosts),
+    formula: 'Profit (INR) ÷ (A_total-inr + CC Fees) × 100',
+    value: (r) => percent(r.totalProfit, r.totalAmazonCosts + r.totalCreditCardFees),
     format: formatPercent,
     color: 'success.main',
     signed: true,
