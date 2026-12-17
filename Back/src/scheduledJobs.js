@@ -330,7 +330,7 @@ async function runOrderListingQtyUpdate() {
 async function runPolicyMessages() {
   console.log('[CRON] Policy messages starting...');
   const result = await processPendingPolicyMessages(50);
-  console.log(`[CRON] Policy messages: processed=${result.processed}, sent=${result.sent}, failed=${result.failed}`);
+  console.log(`[CRON] Policy messages: processed=${result.processed}, sent=${result.sent}, failed=${result.failed}, held=${result.held || 0}`);
 }
 
 async function runAutoCompatForDate() {

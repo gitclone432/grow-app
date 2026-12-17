@@ -141,6 +141,17 @@ import {
   processPendingPolicyMessagesIfEnabled,
 } from '../utils/policyMessageSettings.js';
 import {
+  POLICY_MESSAGE_TEMPLATE,
+  POLICY_SUBJECT_PREFIX,
+  WELCOME_SUBJECT_PREFIX,
+  WELCOME_TEMPLATE,
+  findUnansweredBuyerMessage as findUnansweredBuyerMessageIn,
+  isOurTemplate,
+  isSellerReply,
+  sellerReplyExpr,
+} from '../lib/automatedMessages.js';
+import { getTemplatePatterns } from '../lib/remarkTemplatePatterns.js';
+import {
   isOrderListingQtyUpdateEnabled,
   processPendingListingQtyUpdatesIfEnabled,
 } from '../utils/orderListingQtySettings.js';
@@ -341,13 +352,14 @@ function emptyBuyerReplyState() {
   };
 }
 
-function appendBuyerReplyState(stateMap, key, message) {
+function appendBuyerReplyState(stateMap, key, message, patterns) {
   if (!key) return;
   const current = stateMap.get(key) || emptyBuyerReplyState();
   const when = message?.messageDate ? new Date(message.messageDate) : null;
   const isValidDate = when && !Number.isNaN(when.getTime());
 
-  if (message?.sender === 'BUYER') {
+  // A remark template the sync filed under the buyer is ours, not theirs.
+  if (message?.sender === 'BUYER' && !isOurTemplate(message.body, patterns)) {
     if (isValidDate && (!current.lastBuyerMessageAt || when > current.lastBuyerMessageAt)) {
       current.lastBuyerMessageAt = when;
     }
@@ -356,7 +368,10 @@ function appendBuyerReplyState(stateMap, key, message) {
     }
   }
 
-  if (message?.sender === 'SELLER' && isValidDate) {
+  // Our latest reply: an automatic welcome or policy message, or a status-only
+  // remark template, isn't one (lib/automatedMessages.js). Counted as one, a
+  // welcome or policy sent after the buyer wrote hid them and their unread count.
+  if (isSellerReply(message, patterns) && isValidDate) {
     if (!current.lastSellerMessageAt || when > current.lastSellerMessageAt) {
       current.lastSellerMessageAt = when;
     }
@@ -409,9 +424,12 @@ async function enrichRowsWithBuyerReplyState(rows = []) {
       }));
     }
 
-    const messages = await Message.find({ $or: queryOr })
-      .select('seller orderId buyerUsername itemId sender read messageDate')
-      .lean();
+    const [messages, patterns] = await Promise.all([
+      Message.find({ $or: queryOr })
+        .select('seller orderId buyerUsername itemId sender read messageDate subject body')
+        .lean(),
+      getTemplatePatterns(),
+    ]);
 
     const bySellerOrder = new Map();
     const byOrder = new Map();
@@ -424,14 +442,14 @@ async function enrichRowsWithBuyerReplyState(rows = []) {
       const itemId = normalizeMessageMatchValue(message?.itemId);
 
       if (orderId) {
-        appendBuyerReplyState(byOrder, orderId, message);
+        appendBuyerReplyState(byOrder, orderId, message, patterns);
         if (sellerId) {
-          appendBuyerReplyState(bySellerOrder, `${sellerId}::${orderId}`, message);
+          appendBuyerReplyState(bySellerOrder, `${sellerId}::${orderId}`, message, patterns);
         }
       }
 
       if (sellerId && buyerUsername && itemId) {
-        appendBuyerReplyState(bySellerBuyerItem, `${sellerId}::${buyerUsername}::${itemId}`, message);
+        appendBuyerReplyState(bySellerBuyerItem, `${sellerId}::${buyerUsername}::${itemId}`, message, patterns);
       }
     });
 
@@ -3465,13 +3483,14 @@ const AUTO_WELCOME_MAX_ORDER_AGE_HOURS = Math.max(
   1,
   parseInt(process.env.AUTO_WELCOME_MAX_ORDER_AGE_HOURS || '24', 10) || 24
 );
-const WELCOME_TEMPLATE = `Hello {BUYER_NAME},
+// WELCOME_TEMPLATE lives in lib/automatedMessages.js, which also tells it
+// apart from a reply.
 
-Thank you for your recent purchase!
-
-Orders are typically shipped within 12–24 hours. We will keep you updated, and once your order is shipped, the tracking details will be available on your eBay order page.
-
-If you need any assistance, please feel free to message us at any time. Wishing you a wonderful day!`;
+// The buyer's unanswered message on an order, or null (lib/automatedMessages.js).
+const findUnansweredBuyerMessage = async (order, sellerId) => findUnansweredBuyerMessageIn(order, sellerId, {
+  find: (query) => Message.find(query).select('sender messageDate subject body').lean(),
+  patterns: await getTemplatePatterns(),
+});
 
 // --- HELPER: Send Auto Welcome Message ---
 async function sendAutoWelcomeMessage(seller, order) {
@@ -3516,6 +3535,16 @@ async function sendAutoWelcomeMessage(seller, order) {
 
     if (!buyerUsername || !itemId) return;
 
+    // The buyer already wrote (often a question before buying) and nobody has
+    // answered: a welcome now would make the conversation look answered, and
+    // tell them nothing about what they asked. Left to the person who replies.
+    const waiting = await findUnansweredBuyerMessage(order, seller._id);
+    if (waiting) {
+      await Order.updateOne({ _id: order._id }, { $set: { welcomeMessageHeldAt: new Date() } });
+      console.log(`[Auto-Welcome] Held for ${order.orderId}: ${buyerUsername} is waiting for a reply (message of ${new Date(waiting.messageDate).toISOString()})`);
+      return;
+    }
+
     // 1. Prepare the Message Body
     const sellerName = seller.user?.username || "The Team";
     const body = WELCOME_TEMPLATE
@@ -3533,7 +3562,7 @@ async function sendAutoWelcomeMessage(seller, order) {
         <ItemID>${itemId}</ItemID>
         <MemberMessage>
           <Body>${body.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</Body>
-          <Subject>Thanks for your order! #${order.orderId}</Subject>
+          <Subject>${WELCOME_SUBJECT_PREFIX}${order.orderId}</Subject>
           <QuestionType>General</QuestionType>
           <RecipientID>${buyerUsername}</RecipientID>
         </MemberMessage>
@@ -3560,7 +3589,8 @@ async function sendAutoWelcomeMessage(seller, order) {
       itemTitle: itemTitle,
       buyerUsername: buyerUsername,
       sender: 'SELLER',
-      subject: `Thanks for your order! #${order.orderId}`,
+      sentVia: 'welcome',
+      subject: `${WELCOME_SUBJECT_PREFIX}${order.orderId}`,
       body: body,
       read: true,
       messageType: 'ORDER',
@@ -4848,6 +4878,9 @@ router.get('/stored-orders', async (req, res) => {
     const sellerIdsForSla = [...new Set(orders.map(order => order.seller?._id?.toString()).filter(Boolean))]
       .map(id => new mongoose.Types.ObjectId(id));
 
+    // Remark templates for the reply state below (cached 5 min; without them only
+    // the welcome/policy messages are left out).
+    const slaTemplatePatterns = await promiseWithTimeout(getTemplatePatterns(), 800, { status: null, any: null });
     // Run independent enrichments in parallel (was sequential — major latency on Fulfillment)
     const [conversationMetas, slaAgg, enrichedOrders, itemImageMap] = await Promise.all([
       orderIds.length
@@ -4865,7 +4898,9 @@ router.get('/stored-orders', async (req, res) => {
               $group: {
                 _id: { seller: '$seller', orderId: '$orderId' },
                 lastBuyerMessageAt: { $max: { $cond: [{ $eq: ['$sender', 'BUYER'] }, '$messageDate', null] } },
-                lastSellerMessageAt: { $max: { $cond: [{ $eq: ['$sender', 'SELLER'] }, '$messageDate', null] } }
+                // Our latest reply: an automatic welcome or policy message, or a status-only
+                // remark template, isn't one (lib/automatedMessages.js).
+                lastSellerMessageAt: { $max: { $cond: [sellerReplyExpr({ patterns: slaTemplatePatterns }), '$messageDate', null] } }
               }
             }
           ]).option({ maxTimeMS: 1200 }),
@@ -7595,7 +7630,7 @@ router.post('/poll-all-sellers', requireAuth, requirePageAccess('Fulfillment'), 
       .then((r) => {
         if (r.skipped) return;
         if (r.processed > 0) {
-          console.log(`[PolicyMessage] Background run: processed=${r.processed}, sent=${r.sent}, failed=${r.failed}`);
+          console.log(`[PolicyMessage] Background run: processed=${r.processed}, sent=${r.sent}, failed=${r.failed}, held=${r.held || 0}`);
         }
       })
       .catch((e) => console.error('[PolicyMessage] Background run failed:', e.message));
@@ -7834,7 +7869,7 @@ export async function scheduledPollNewOrders({ fetchFinances = true } = {}) {
       .then((r) => {
         if (r.skipped) return;
         if (r.processed > 0) {
-          console.log(`[PolicyMessage] Background run: processed=${r.processed}, sent=${r.sent}, failed=${r.failed}`);
+          console.log(`[PolicyMessage] Background run: processed=${r.processed}, sent=${r.sent}, failed=${r.failed}, held=${r.held || 0}`);
         }
       })
       .catch((e) => console.error('[PolicyMessage] Background run failed:', e.message));
@@ -15415,6 +15450,13 @@ async function uploadImageToEbay(token, filePath) {
   }
 }
 
+// What a send request says it is (Message.sentVia): a remark template, with its
+// remark, or a message typed in a chat.
+function sentViaFrom(body = {}) {
+  const remark = String(body.remarkTemplate || '').trim().slice(0, 100);
+  return body.sentVia === 'remark' ? { sentVia: 'remark', remarkTemplate: remark } : { sentVia: 'chat', remarkTemplate: '' };
+}
+
 // 3. SEND MESSAGE (Chat Window)
 router.post('/send-message', requireAuth, requirePageAccess(['BuyerMessages', 'Disputes', 'ConversationManagement', 'FulfillmentNotes', 'AmazonArrivals', 'Fulfillment']), async (req, res) => {
   const {
@@ -15584,6 +15626,8 @@ router.post('/send-message', requireAuth, requirePageAccess(['BuyerMessages', 'D
         messageMedia,
         read: true,
         messageType: isTransaction ? 'ORDER' : 'INQUIRY',
+        ...sentViaFrom(req.body),
+        sentBy: await getAuditUsername(req),
         messageDate: new Date(),
         externalMessageId: commerceResult.messageId ? `commerce-${commerceResult.messageId}` : undefined
       });
@@ -15679,6 +15723,8 @@ router.post('/send-message', requireAuth, requirePageAccess(['BuyerMessages', 'D
         mediaUrls: finalMediaUrls || [],
         read: true,
         messageType: isTransaction ? 'ORDER' : 'INQUIRY',
+        ...sentViaFrom(req.body),
+        sentBy: await getAuditUsername(req),
         messageDate: new Date()
       });
 
@@ -21324,6 +21370,8 @@ router.post('/conversation-meta/batch', requireAuth, async (req, res) => {
 // Assigned compliance-board conversations that may be outside the live inbox window.
 router.get('/conversation-meta/assigned-board', requireAuth, async (req, res) => {
   try {
+    // Remark templates, so a status-only template isn't taken for a reply (lib/remarkTemplatePatterns.js).
+    const boardTemplatePatterns = await getTemplatePatterns();
     const {
       sellerId = '',
       searchOrderId = '',
@@ -21449,8 +21497,10 @@ router.get('/conversation-meta/assigned-board', requireAuth, async (req, res) =>
                 lastBuyerMessageAt: {
                   $max: { $cond: [{ $eq: ['$sender', 'BUYER'] }, '$messageDate', null] }
                 },
+                // Our latest reply: an automatic welcome or policy message, or a status-only
+                // remark template, isn't one (lib/automatedMessages.js).
                 lastSellerMessageAt: {
-                  $max: { $cond: [{ $eq: ['$sender', 'SELLER'] }, '$messageDate', null] }
+                  $max: { $cond: [sellerReplyExpr({ patterns: boardTemplatePatterns }), '$messageDate', null] }
                 },
                 unreadCount: {
                   $sum: { $cond: [{ $and: [{ $eq: ['$read', false] }, { $eq: ['$sender', 'BUYER'] }] }, 1, 0] }
@@ -21751,7 +21801,7 @@ function buildConversationManagementBasePipeline(query = {}) {
   return pipeline;
 }
 
-function buildConversationManagementMessageStages() {
+function buildConversationManagementMessageStages(patterns) {
   return [
     {
       $lookup: {
@@ -21793,9 +21843,11 @@ function buildConversationManagementMessageStages() {
                   $cond: [{ $eq: ['$sender', 'BUYER'] }, '$messageDate', null]
                 }
               },
+              // An automatic welcome or policy message, or a status-only remark
+              // template, isn't a reply (lib/automatedMessages.js).
               lastSellerMessageAt: {
                 $max: {
-                  $cond: [{ $eq: ['$sender', 'SELLER'] }, '$messageDate', null]
+                  $cond: [sellerReplyExpr({ patterns }), '$messageDate', null]
                 }
               }
             }
@@ -21839,7 +21891,7 @@ router.get('/conversation-management/list', requireAuth, async (req, res) => {
 
   try {
     const basePipeline = buildConversationManagementBasePipeline(req.query);
-    const messageStages = buildConversationManagementMessageStages();
+    const messageStages = buildConversationManagementMessageStages(await getTemplatePatterns());
 
     const [result] = await ConversationMeta.aggregate([
       ...basePipeline,
@@ -21882,7 +21934,7 @@ router.get('/conversation-management/export', requireAuth, async (req, res) => {
     const list = await ConversationMeta.aggregate([
       ...buildConversationManagementBasePipeline(req.query),
       { $sort: { updatedAt: -1 } },
-      ...buildConversationManagementMessageStages()
+      ...buildConversationManagementMessageStages(await getTemplatePatterns())
     ]);
 
     res.json(list);
@@ -25593,13 +25645,13 @@ router.patch('/orders/:orderId/logs', requireAuth, async (req, res) => {
 // POLICY MESSAGE FEATURE (20-minute follow-up message)
 // =====================================================
 
-const POLICY_MESSAGE_TEMPLATE = `If you have any questions or concerns, please contact us directly through eBay messages. We’re always happy to help and resolve issues quickly.
-
-Please note that once an order is processed, cancellation may not be possible. Also, before opening any cases such as INR, returns, or payment disputes, we kindly request you to message us first. We genuinely want to assist you and make things right.
-
-As a small business, your support means a lot to us. Thank you for your understanding!`;
+// POLICY_MESSAGE_TEMPLATE lives in lib/automatedMessages.js.
 
 const POLICY_MESSAGE_DELAY_MS = 20 * 60 * 1000; // 20 minutes
+// While the buyer waits for a reply, the policy message waits too, and is
+// looked at again this much later (until a person replies, or the order ships
+// and it is no longer due).
+const POLICY_MESSAGE_HOLD_MS = 15 * 60 * 1000;
 
 function getPolicyEligibilityDate(creationDate) {
   const createdAt = creationDate ? new Date(creationDate) : new Date();
@@ -25625,6 +25677,53 @@ function getPolicyMessageQuery(now = new Date()) {
     ]
   };
 }
+
+// The remark pop-up warns before a template goes to a buyer who is waiting for
+// a reply: sending "Your order has shipped" on top of an unanswered address
+// change made it look answered (lib/automatedMessages.js).
+/**
+ * @swagger
+ * /ebay/orders/{orderId}/awaiting-reply:
+ *   get:
+ *     summary: The buyer's unanswered message on an order, if any
+ *     description: |
+ *       The buyer's latest message when nobody has replied since. Automatic welcome and policy
+ *       messages don't count as a reply, and a plain "thanks" or "ok" is not treated as waiting.
+ *       Read from the synced messages.
+ *     tags: [eBay Orders]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: orderId
+ *         required: true
+ *         description: The order's MongoDB _id or its eBay order id
+ *         schema:
+ *           type: string
+ *     responses:
+ *       200:
+ *         description: Whether the buyer is waiting, and their message
+ *       404:
+ *         description: Order not found
+ */
+router.get('/orders/:orderId/awaiting-reply', requireAuth, async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const order = await Order.findOne(mongoose.Types.ObjectId.isValid(orderId) ? { _id: orderId } : { orderId })
+      .select('orderId legacyOrderId seller buyer.username lineItems.legacyItemId itemNumber')
+      .lean();
+    if (!order) return res.status(404).json({ error: 'Order not found' });
+    const waiting = await findUnansweredBuyerMessage(order, order.seller);
+    res.json({
+      waiting: Boolean(waiting),
+      messageAt: waiting?.messageDate || null,
+      message: waiting ? String(waiting.body || '').slice(0, 1000) : null,
+    });
+  } catch (err) {
+    console.error('Error reading awaiting reply:', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
 
 // Compatibility endpoint kept for existing UI wiring
 router.patch('/orders/:orderId/auto-message-toggle', requireAuth, async (req, res) => {
@@ -25734,7 +25833,7 @@ async function sendPolicyMessage(order, seller) {
       <RequesterCredentials><eBayAuthToken>${token}</eBayAuthToken></RequesterCredentials>
       <ItemID>${itemId}</ItemID>
       <MemberMessage>
-        <Subject>Order Policy - #${order.orderId}</Subject>
+        <Subject>${POLICY_SUBJECT_PREFIX}${order.orderId}</Subject>
         <Body>${escapedBody}</Body>
         <QuestionType>General</QuestionType>
         <RecipientID>${buyerUsername}</RecipientID>
@@ -25764,7 +25863,8 @@ async function sendPolicyMessage(order, seller) {
         itemTitle,
         buyerUsername,
         sender: 'SELLER',
-        subject: `Order Policy - #${order.orderId}`,
+        sentVia: 'policy',
+        subject: `${POLICY_SUBJECT_PREFIX}${order.orderId}`,
         body: POLICY_MESSAGE_TEMPLATE,
         read: true,
         messageType: 'ORDER',
@@ -25793,10 +25893,24 @@ async function processPendingPolicyMessages(limit = 50) {
 
   let successCount = 0;
   let failCount = 0;
+  let heldCount = 0;
 
   for (const order of orders) {
     if (!order.seller) {
       failCount++;
+      continue;
+    }
+
+    // The buyer wrote and nobody has answered: sent now, this would make the
+    // conversation look answered. Pushed back instead (POLICY_MESSAGE_HOLD_MS).
+    const waiting = await findUnansweredBuyerMessage(order, order.seller._id);
+    if (waiting) {
+      heldCount++;
+      await Order.updateOne(
+        { _id: order._id, policyMessageSent: { $ne: true } },
+        { $set: { policyMessageEligibleAt: new Date(Date.now() + POLICY_MESSAGE_HOLD_MS), policyMessageHeldAt: new Date() } }
+      );
+      console.log(`[PolicyMessage] Held for ${order.orderId}: the buyer is waiting for a reply`);
       continue;
     }
 
@@ -25807,7 +25921,7 @@ async function processPendingPolicyMessages(limit = 50) {
     await new Promise(resolve => setTimeout(resolve, 500));
   }
 
-  return { processed: orders.length, sent: successCount, failed: failCount };
+  return { processed: orders.length, sent: successCount, failed: failCount, held: heldCount };
 }
 
 // Compatibility endpoint path kept to avoid breaking existing UI button

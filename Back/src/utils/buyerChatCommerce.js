@@ -12,6 +12,8 @@ import {
   EbayMessageConversation,
   EbayMessageConversationMessage
 } from '../models/EbayMessageConversation.js';
+import { isAutomatedMessage, isOurTemplate, isSellerReply, isStatusTemplate } from '../lib/automatedMessages.js';
+import { getTemplatePatterns } from '../lib/remarkTemplatePatterns.js';
 
 function escapeRegexLiteral(value) {
   return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -85,20 +87,23 @@ function emptyBuyerReplyState() {
   };
 }
 
-function appendBuyerReplyState(stateMap, key, message) {
+function appendBuyerReplyState(stateMap, key, message, patterns) {
   if (!key) return;
 
   const current = stateMap.get(key) || emptyBuyerReplyState();
   const when = message?.messageDate ? new Date(message.messageDate) : null;
   const isValidDate = when && !Number.isNaN(when.getTime());
 
-  if (message?.sender === 'BUYER' && isValidDate) {
+  // A remark template the sync filed under the buyer is ours, not theirs.
+  if (message?.sender === 'BUYER' && isValidDate && !isOurTemplate(message.body, patterns)) {
     if (!current.lastBuyerMessageAt || when > current.lastBuyerMessageAt) {
       current.lastBuyerMessageAt = when;
     }
   }
 
-  if (message?.sender === 'SELLER' && isValidDate) {
+  // Our latest reply: an automatic welcome or policy message, or a status-only
+  // remark template, isn't one (lib/automatedMessages.js).
+  if (isSellerReply(message, patterns) && isValidDate) {
     if (!current.lastSellerMessageAt || when > current.lastSellerMessageAt) {
       current.lastSellerMessageAt = when;
     }
@@ -107,7 +112,7 @@ function appendBuyerReplyState(stateMap, key, message) {
   stateMap.set(key, current);
 }
 
-function appendCommerceBuyerReplyState(stateMap, key, message, thread = {}) {
+function appendCommerceBuyerReplyState(stateMap, key, message, thread = {}, patterns) {
   if (!key) return;
 
   const current = stateMap.get(key) || emptyBuyerReplyState();
@@ -129,13 +134,19 @@ function appendCommerceBuyerReplyState(stateMap, key, message, thread = {}) {
     message?.recipientUsername
   );
 
-  if (senderRole === 'BUYER') {
+  // Commerce message bodies can be HTML; compare their text.
+  const text = stripHtml(message?.messageBody);
+
+  if (senderRole === 'BUYER' && !isOurTemplate(text, patterns)) {
     if (!current.lastBuyerMessageAt || when > current.lastBuyerMessageAt) {
       current.lastBuyerMessageAt = when;
     }
   }
 
-  if (senderRole === 'SELLER') {
+  // The welcome and policy messages come back from eBay as ours too, and so do
+  // status-only remark templates; none of them is a reply.
+  if (senderRole === 'SELLER' && !isAutomatedMessage({ subject: message?.subject, body: text })
+    && !isStatusTemplate(text, patterns)) {
     if (!current.lastSellerMessageAt || when > current.lastSellerMessageAt) {
       current.lastSellerMessageAt = when;
     }
@@ -200,15 +211,16 @@ async function enrichThreadsWithBuyerReplyState(threads = []) {
     conversationId,
   }));
 
-  const [messages, commerceMessages] = await Promise.all([
+  const [messages, commerceMessages, patterns] = await Promise.all([
     Message.find({ $or: queryOr })
-      .select('seller orderId buyerUsername itemId sender messageDate')
+      .select('seller orderId buyerUsername itemId sender messageDate subject body')
       .lean(),
     commerceMessageOr.length > 0
       ? EbayMessageConversationMessage.find({ $or: commerceMessageOr })
-          .select('seller conversationId senderUsername recipientUsername createdDate createdAt')
+          .select('seller conversationId senderUsername recipientUsername createdDate createdAt subject messageBody')
           .lean()
-      : Promise.resolve([])
+      : Promise.resolve([]),
+    getTemplatePatterns(),
   ]);
 
   const bySellerOrder = new Map();
@@ -230,14 +242,14 @@ async function enrichThreadsWithBuyerReplyState(threads = []) {
     const itemId = normalizeMessageMatchValue(message?.itemId);
 
     if (orderId) {
-      appendBuyerReplyState(byOrder, orderId, message);
+      appendBuyerReplyState(byOrder, orderId, message, patterns);
       if (sellerId) {
-        appendBuyerReplyState(bySellerOrder, `${sellerId}::${orderId}`, message);
+        appendBuyerReplyState(bySellerOrder, `${sellerId}::${orderId}`, message, patterns);
       }
     }
 
     if (sellerId && buyerUsername && itemId) {
-      appendBuyerReplyState(bySellerBuyerItem, `${sellerId}::${buyerUsername}::${itemId}`, message);
+      appendBuyerReplyState(bySellerBuyerItem, `${sellerId}::${buyerUsername}::${itemId}`, message, patterns);
     }
   });
 
@@ -253,7 +265,8 @@ async function enrichThreadsWithBuyerReplyState(threads = []) {
       bySellerConversation,
       `${sellerId}::${conversationId}`,
       message,
-      thread
+      thread,
+      patterns
     );
   });
 
