@@ -164,6 +164,11 @@ const OrderSchema = new mongoose.Schema(
     policyMessageSent: { type: Boolean, default: false },
     policyMessageSentAt: Date,
     policyMessageDisabled: { type: Boolean, default: false },
+    // Last time the policy message was held back because the buyer was waiting
+    // for a reply (it is tried again later), and when the welcome was skipped
+    // for the same reason (lib/automatedMessages.js).
+    policyMessageHeldAt: { type: Date, default: null },
+    welcomeMessageHeldAt: { type: Date, default: null },
     policyMessageEligibleAt: {
       type: Date,
       default: function () {

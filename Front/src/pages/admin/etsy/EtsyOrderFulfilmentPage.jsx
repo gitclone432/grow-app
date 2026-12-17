@@ -110,6 +110,21 @@ function toDateKey(value) {
   return new Date(timestamp).toISOString().slice(0, 10);
 }
 
+function formatAssignedDate(value) {
+  const date = new Date(value || '');
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (part) => String(part).padStart(2, '0');
+  return `${pad(date.getDate())}-${pad(date.getMonth() + 1)}-${date.getFullYear()}`;
+}
+
+// Local calendar day as yyyy-mm-dd, so the filter agrees with the date shown on the row.
+function matchesAssignedDateFilter(assignedAt, from, to) {
+  if (!from && !to) return true;
+  const dateKey = formatAssignedDate(assignedAt).split('-').reverse().join('-');
+  if (!dateKey) return false;
+  return (!from || dateKey >= from) && (!to || dateKey <= to);
+}
+
 function matchesDateFilter(order, {
   field,
   mode,
@@ -406,9 +421,14 @@ export default function EtsyOrderFulfilmentPage({
   const [savingCells, setSavingCells] = useState({});
   const [deletingIds, setDeletingIds] = useState({});
   const [supplierAccounts, setSupplierAccounts] = useState([]);
-  const [returnedOrderIds, setReturnedOrderIds] = useState(() => new Set());
+  // Fulfilment row id -> date it was assigned to return.
+  const [returnedOrderIds, setReturnedOrderIds] = useState(() => new Map());
   const [returningIds, setReturningIds] = useState({});
   const [returnFilter, setReturnFilter] = useState('');
+  const isReturnLabelsSheet = apiBasePath === RETURN_LABELS_API_PATH;
+  const showAssignedDateFilter = Boolean(returnLabelsApiPath) || isReturnLabelsSheet;
+  const [assignedFrom, setAssignedFrom] = useState('');
+  const [assignedTo, setAssignedTo] = useState('');
   const hiddenKeys = useMemo(
     () => (hiddenColumnKeys instanceof Set ? hiddenColumnKeys : new Set(hiddenColumnKeys || [])),
     [hiddenColumnKeys]
@@ -457,14 +477,14 @@ export default function EtsyOrderFulfilmentPage({
           : column;
         const withOptions = labeled.key === 'amazonAccount'
           ? { ...labeled, options: ['', ...supplierAccountNames] }
-          : labeled.key === 'rowNum' && returnLabelsApiPath
+          : labeled.key === 'rowNum' && (returnLabelsApiPath || isReturnLabelsSheet)
             ? { ...labeled, minWidth: ROW_NUM_WIDTH_WITH_RETURN }
             : labeled;
         return columnBehaviorOverrides[withOptions.key]
           ? { ...withOptions, ...columnBehaviorOverrides[withOptions.key] }
           : withOptions;
       }),
-    [supplierAccountNames, hiddenKeys, columnLabelOverrides, columnBehaviorOverrides, returnLabelsApiPath]
+    [supplierAccountNames, hiddenKeys, columnLabelOverrides, columnBehaviorOverrides, returnLabelsApiPath, isReturnLabelsSheet]
   );
 
   const visibleColumnsSet = useMemo(() => new Set(effectiveVisibleColumns), [effectiveVisibleColumns]);
@@ -572,9 +592,11 @@ export default function EtsyOrderFulfilmentPage({
     if (!returnLabelsApiPath) return;
     try {
       const { data } = await api.get(`${returnLabelsApiPath}/source-ids`);
-      setReturnedOrderIds(new Set(Array.isArray(data.sourceOrderIds) ? data.sourceOrderIds : []));
+      setReturnedOrderIds(new Map(
+        (data.assignments || []).map((item) => [item.sourceOrderId, item.assignedAt])
+      ));
     } catch {
-      setReturnedOrderIds(new Set());
+      setReturnedOrderIds(new Map());
     }
   }, [returnLabelsApiPath]);
 
@@ -621,12 +643,21 @@ export default function EtsyOrderFulfilmentPage({
       && matchesOrderIdFilter(order, orderIdSearch)
       && (!returnLabelsApiPath || !returnFilter
         || (returnFilter === 'returned') === returnedOrderIds.has(String(order._id)))
+      && (!showAssignedDateFilter || matchesAssignedDateFilter(
+        isReturnLabelsSheet ? order.createdAt : returnedOrderIds.get(String(order._id)),
+        assignedFrom,
+        assignedTo,
+      ))
     )),
     [
       orders,
       returnLabelsApiPath,
       returnFilter,
       returnedOrderIds,
+      showAssignedDateFilter,
+      isReturnLabelsSheet,
+      assignedFrom,
+      assignedTo,
       buyerNameSearch,
       orderIdSearch,
       dateFilterField,
@@ -712,6 +743,8 @@ export default function EtsyOrderFulfilmentPage({
     buyerNameSearch,
     orderIdSearch,
     returnFilter,
+    assignedFrom,
+    assignedTo,
   ]);
 
   const totalPages = Math.max(1, Math.ceil(sortedOrders.length / ROWS_PER_PAGE));
@@ -747,12 +780,12 @@ export default function EtsyOrderFulfilmentPage({
     if (!returnLabelsApiPath) return;
     setReturningIds((prev) => ({ ...prev, [orderId]: true }));
     try {
-      await api.post(`${returnLabelsApiPath}/from-fulfilment/${orderId}`);
-      setReturnedOrderIds((prev) => new Set(prev).add(String(orderId)));
+      const { data } = await api.post(`${returnLabelsApiPath}/from-fulfilment/${orderId}`);
+      setReturnedOrderIds((prev) => new Map(prev).set(String(orderId), data.order.createdAt));
       setSnackbar({ open: true, message: 'Row added to Return Labels', severity: 'success' });
     } catch (err) {
       if (err.response?.status === 409) {
-        setReturnedOrderIds((prev) => new Set(prev).add(String(orderId)));
+        loadReturnedOrderIds();
       }
       setSnackbar({
         open: true,
@@ -939,7 +972,8 @@ export default function EtsyOrderFulfilmentPage({
     || (showRemarkFilter && Boolean(selectedRemark))
     || Boolean(buyerNameSearch.trim())
     || Boolean(orderIdSearch.trim())
-    || (Boolean(returnLabelsApiPath) && Boolean(returnFilter));
+    || (Boolean(returnLabelsApiPath) && Boolean(returnFilter))
+    || (showAssignedDateFilter && Boolean(assignedFrom || assignedTo));
 
   const handleClearFilters = () => {
     setBuyerNameSearch('');
@@ -953,6 +987,8 @@ export default function EtsyOrderFulfilmentPage({
     setSelectedRegion('');
     setSelectedRemark('');
     setReturnFilter('');
+    setAssignedFrom('');
+    setAssignedTo('');
   };
 
   const selectStorePrompt = allowImport || allowCreate
@@ -1239,6 +1275,31 @@ export default function EtsyOrderFulfilmentPage({
               </FormControl>
             )}
 
+            {showAssignedDateFilter && (
+              <>
+                <TextField
+                  size="small"
+                  type="date"
+                  label="Return assigned from"
+                  value={assignedFrom}
+                  onChange={(e) => setAssignedFrom(e.target.value)}
+                  InputLabelProps={{ shrink: true }}
+                  disabled={!selectedStoreId}
+                  sx={{ minWidth: { xs: '100%', sm: 170 } }}
+                />
+                <TextField
+                  size="small"
+                  type="date"
+                  label="Return assigned to"
+                  value={assignedTo}
+                  onChange={(e) => setAssignedTo(e.target.value)}
+                  InputLabelProps={{ shrink: true }}
+                  disabled={!selectedStoreId}
+                  sx={{ minWidth: { xs: '100%', sm: 170 } }}
+                />
+              </>
+            )}
+
             <TextField
               size="small"
               label="Buyer name"
@@ -1451,6 +1512,9 @@ export default function EtsyOrderFulfilmentPage({
                   const rowSaving = isRowSaving(row._id);
                   const rowDeleting = Boolean(deletingIds[row._id]);
                   const storeLabel = row.storeName || storeNameById[String(row.store)] || '-';
+                  const returnAssignedDate = formatAssignedDate(
+                    isReturnLabelsSheet ? row.createdAt : returnedOrderIds.get(String(row._id))
+                  );
 
                   return (
                     <TableRow
@@ -1470,6 +1534,7 @@ export default function EtsyOrderFulfilmentPage({
                           sx={getBodyCellSx(column, rowSaving, absoluteIndex, theme)}
                         >
                           {column.key === 'rowNum' ? (
+                            <>
                             <EtsyRowNumberCell
                               serialNumber={serialNumber}
                               deleting={rowDeleting}
@@ -1510,6 +1575,12 @@ export default function EtsyOrderFulfilmentPage({
                                 )
                               ) : null}
                             />
+                            {returnAssignedDate && (
+                              <Typography variant="caption" display="block" color="text.secondary">
+                                Assigned {returnAssignedDate}
+                              </Typography>
+                            )}
+                            </>
                           ) : column.key === 'storeName' ? (
                             <Typography variant="body2" fontWeight="medium" noWrap>
                               {storeLabel}

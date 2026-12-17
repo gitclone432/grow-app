@@ -46,6 +46,7 @@ import ChatModal from '../../components/ChatModal';
 import OrderDetailsModal from '../../components/OrderDetailsModal';
 import RemarkTemplateManagerModal from '../../components/RemarkTemplateManagerModal';
 import RemarkUpdatedInfo, { remarkAuditFrom } from '../../components/RemarkUpdatedInfo';
+import AwaitingReplyWarning, { useAwaitingReply } from '../../components/AwaitingReplyWarning';
 import SectionCard from '../../components/SectionCard.jsx';
 import { tableContainerSx, tableHeaderCellSx, tableBodyRowSx, yellowOutlinedButtonSx } from '../../theme/tableStyles.js';
 import {
@@ -280,6 +281,8 @@ export default function AmazonArrivalsPage() {
   const [editableRemarkMessage, setEditableRemarkMessage] = useState('');
   const [remarkAttachments, setRemarkAttachments] = useState([]);
   const fileInputRefRemark = useRef(null);
+  // Unanswered buyer message for the order in the open remark dialog, if any
+  const remarkBuyerWaiting = useAwaitingReply(remarkConfirmOpen ? pendingRemarkUpdate?.order : null);
   const [remarkTemplates, setRemarkTemplates] = useState([]);
   const [manageRemarkTemplatesOpen, setManageRemarkTemplatesOpen] = useState(false);
 
@@ -551,7 +554,10 @@ export default function AmazonArrivalsPage() {
       itemId: order.itemNumber || order.lineItems?.[0]?.legacyItemId,
       sellerId: order.seller?._id || order.seller || order.sellerId || undefined,
       body: messageBody,
-      subject: `Regarding Order #${order.orderId}`
+      subject: `Regarding Order #${order.orderId}`,
+      // Tagged as a remark template, so it isn't taken for a reply to the buyer.
+      sentVia: 'remark',
+      remarkTemplate: remarkValue
     });
     return true;
   };
@@ -569,7 +575,10 @@ export default function AmazonArrivalsPage() {
         sellerId: order.sellerId || order.seller?._id,
         conversationId: null,
         body: editableRemarkMessage,
-        mediaUrls: mediaUrls.length > 0 ? mediaUrls : []
+        mediaUrls: mediaUrls.length > 0 ? mediaUrls : [],
+        // Tagged as a remark template, so it isn't taken for a reply to the buyer.
+        sentVia: 'remark',
+        remarkTemplate: remarkValue
       });
       showSnack('success', `✅ Message sent and remark updated to "${remarkValue}"`);
       const updated = await applyRemarkUpdateOnly(orderId, remarkValue);
@@ -580,6 +589,10 @@ export default function AmazonArrivalsPage() {
           )
         );
       }
+      // As the Fulfillment Dashboard does: the order shows its remark message went out.
+      api.patch(`/ebay/orders/${orderId}/manual-fields`, { remarkMessageSent: true })
+        .then(() => setOrders((prev) => prev.map((o) => (o._id === orderId ? { ...o, remarkMessageSent: true } : o))))
+        .catch((err) => console.warn('Remark message sent, but not marked as sent:', err?.message));
     } catch (err) {
       showSnack('error', err?.response?.data?.error || 'Failed to send message');
     } finally {
@@ -1326,7 +1339,8 @@ export default function AmazonArrivalsPage() {
               <Alert severity="info" icon={<InfoIcon />}>
                 You are updating the remark to <strong>"{pendingRemarkUpdate?.remarkValue}"</strong>.
               </Alert>
-              
+              <AwaitingReplyWarning waiting={remarkBuyerWaiting} />
+
               <Box>
                 <Typography variant="subtitle2" sx={{ mb: 1, fontWeight: 600 }}>
                   Message Preview (Edit as needed):
@@ -1397,10 +1411,10 @@ export default function AmazonArrivalsPage() {
             </Button>
             <Button 
               onClick={handleConfirmRemarkMessage} 
-              disabled={sendingRemarkMessage || !editableRemarkMessage.trim()} 
+              disabled={sendingRemarkMessage || !editableRemarkMessage.trim()}
               variant="contained"
             >
-              {sendingRemarkMessage ? 'Sending...' : 'Send Message & Update Remark'}
+              {sendingRemarkMessage ? 'Sending...' : remarkBuyerWaiting ? 'Send Anyway & Update Remark' : 'Send Message & Update Remark'}
             </Button>
           </DialogActions>
         </Dialog>

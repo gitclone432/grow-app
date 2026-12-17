@@ -17,6 +17,7 @@ import {
 } from './routes/ebay.js';
 import { refreshDiscountAlertsCache } from './routes/discounts.js';
 import { syncAdCampaignsAllSellers } from './routes/adCampaigns.js';
+import { syncEbayMessagesAllSellers } from './routes/ebayMessages.js';
 import { scheduledSkuIndexSyncAllSellers } from './lib/skuIndexSync.js';
 import { importTransactionsFromGmail } from './utils/gmailTransactionImporter.js';
 import { runScheduledDirectListJobs } from './lib/directListJobRunner.js';
@@ -154,6 +155,14 @@ export const CRON_JOB_DEFINITIONS = [
     description: 'Same as Check New on Buyer Messages: pull latest eBay conversations for all connected sellers into Mongo (Commerce summary + background Trading crawl). Replaces the old per-browser Auto-sync timer. When disabled, only Sync Today+ / Check New buttons fetch from eBay. Throttled to every 30m to reduce Render egress.',
     cronExpr: '*/30 * * * *',
     timezone: 'America/Los_Angeles',
+    enabled: true,
+  },
+  {
+    jobKey: 'ebaySystemMessagesSync',
+    label: 'eBay Messages sync',
+    description: 'Save new messages sent by eBay itself (holds, returns, cases, payouts) for all connected sellers, for the eBay Messages page. The first run brings in the last 90 days. Titles only; nothing is changed on eBay.',
+    cronExpr: '3,13,23,33,43,53 * * * *',
+    timezone: 'Asia/Kolkata',
     enabled: true,
   },
   {
@@ -321,7 +330,7 @@ async function runOrderListingQtyUpdate() {
 async function runPolicyMessages() {
   console.log('[CRON] Policy messages starting...');
   const result = await processPendingPolicyMessages(50);
-  console.log(`[CRON] Policy messages: processed=${result.processed}, sent=${result.sent}, failed=${result.failed}`);
+  console.log(`[CRON] Policy messages: processed=${result.processed}, sent=${result.sent}, failed=${result.failed}, held=${result.held || 0}`);
 }
 
 async function runAutoCompatForDate() {
@@ -350,6 +359,13 @@ async function runSkuIndexSyncAllSellers() {
   console.log('[CRON] SKU index sync (all sellers) starting…');
   const results = await scheduledSkuIndexSyncAllSellers();
   console.log(`[CRON] SKU index sync finished ${Array.isArray(results) ? results.length : 0} seller(s)`);
+}
+
+async function runEbaySystemMessagesSync() {
+  const run = await syncEbayMessagesAllSellers();
+  console.log(run
+    ? `[CRON] eBay Messages sync: ${run.added} new message(s), ${run.completed} seller(s), ${run.failures.length} failed`
+    : '[CRON] eBay Messages sync skipped (already running)');
 }
 
 async function runAdCampaignsSync() {
@@ -403,6 +419,7 @@ const CRON_JOB_HANDLERS = {
   financesTransactionsSync: scheduledSyncFinancesTransactions,
   refundAutoAssign: runRefundAutoAssign,
   adCampaignsSync: runAdCampaignsSync,
+  ebaySystemMessagesSync: runEbaySystemMessagesSync,
   dailyTimerAutoStop: runDailyTimerAutoStop,
   csvAutoUpload: runCsvAutoUpload,
   directListBulkJobs: runDirectListBulkJobs,

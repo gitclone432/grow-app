@@ -88,6 +88,7 @@ import { getTodayPtDateString } from '../../lib/pacificDate.js';
 import { sortSellersByName } from '../../lib/sellersSort';
 import ChatModal from '../../components/ChatModal';
 import BuyerMessageSentIndicator from '../../components/BuyerMessageSentIndicator';
+import AwaitingReplyWarning, { useAwaitingReply } from '../../components/AwaitingReplyWarning';
 import RemarkTemplateManagerModal from '../../components/RemarkTemplateManagerModal';
 import RemarkUpdatedInfo, { remarkAuditFrom, issueReasonAuditFrom } from '../../components/RemarkUpdatedInfo';
 import ResolutionOptionsModal from '../../components/ResolutionOptionsModal';
@@ -2083,6 +2084,8 @@ function FulfillmentDashboard() {
   const [editableRemarkMessage, setEditableRemarkMessage] = useState('');
   const [remarkAttachments, setRemarkAttachments] = useState([]);
   const fileInputRefRemark = useRef(null);
+  // Unanswered buyer message for the order in the open remark dialog, if any
+  const remarkBuyerWaiting = useAwaitingReply(remarkConfirmOpen ? pendingRemarkUpdate?.order : null);
   const [remarkTemplates, setRemarkTemplates] = useState([]);
   const [manageRemarkTemplatesOpen, setManageRemarkTemplatesOpen] = useState(false);
   const [issueReasonOptions, setIssueReasonOptions] = useState([]);
@@ -2343,7 +2346,10 @@ function FulfillmentDashboard() {
         buyerUsername: order.buyer?.username,
         itemId: order.itemNumber || order.lineItems?.[0]?.legacyItemId,
         body: messageBody,
-        subject: `Regarding Order #${order.orderId}`
+        subject: `Regarding Order #${order.orderId}`,
+        // Tagged as a remark template, so it isn't taken for a reply to the buyer.
+        sentVia: 'remark',
+        remarkTemplate: remarkValue
       });
 
       console.log(`Auto-message sent for remark: ${remarkValue}`);
@@ -2383,7 +2389,10 @@ function FulfillmentDashboard() {
         sellerId: order.sellerId || order.seller?._id,
         conversationId: null,
         body: editableRemarkMessage,
-        mediaUrls: mediaUrls.length > 0 ? mediaUrls : []
+        mediaUrls: mediaUrls.length > 0 ? mediaUrls : [],
+        // Tagged as a remark template, so it isn't taken for a reply to the buyer.
+        sentVia: 'remark',
+        remarkTemplate: remarkValue
       });
 
       clearBuyerMessageIndicator({
@@ -6417,6 +6426,7 @@ function FulfillmentDashboard() {
               <Alert severity="info" icon={<InfoIcon />}>
                 You're updating the remark to <strong>"{pendingRemarkUpdate?.remarkValue}"</strong>
               </Alert>
+              <AwaitingReplyWarning waiting={remarkBuyerWaiting} />
               <TextField
                 select
                 label="Reason (Issue)"
@@ -6500,7 +6510,7 @@ function FulfillmentDashboard() {
               disabled={!editableRemarkMessage.trim() || sendingRemarkMessage}
               startIcon={sendingRemarkMessage ? <CircularProgress size={20} /> : <SendIcon />}
             >
-              {sendingRemarkMessage ? 'Sending...' : 'Send Message & Update Remark'}
+              {sendingRemarkMessage ? 'Sending...' : remarkBuyerWaiting ? 'Send Anyway & Update Remark' : 'Send Message & Update Remark'}
             </Button>
           </DialogActions>
         </Dialog>
