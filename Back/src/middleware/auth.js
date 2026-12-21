@@ -155,6 +155,7 @@ export const PAGE_DEFAULT_ROLES = {
   'EndListingStats': ['superadmin', 'listingadmin'],
   'EndListingByDate': ['superadmin', 'listingadmin'],
   'PrecheckAiUsage': ['superadmin', 'listingadmin'],
+  'StoreChangeLog': ['superadmin', 'listingadmin'],
   'AdsAndMarketing': ['superadmin', 'listingadmin'],
   'AdCampaigns': ['superadmin', 'listingadmin'],
   'MarketingCampaigns': ['superadmin', 'listingadmin'],

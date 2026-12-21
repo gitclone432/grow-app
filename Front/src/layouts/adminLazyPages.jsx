@@ -80,6 +80,7 @@ export const FinancesTransactionsPage = lazy(() => import('../pages/admin/Financ
 export const FinancesPayoutGroupsPage = lazy(() => import('../pages/admin/FinancesPayoutGroupsPage.jsx'));
 export const EbayMessagesPage = lazy(() => import('../pages/admin/EbayMessagesPage.jsx'));
 export const AdCampaignsPage = lazy(() => import('../pages/admin/AdCampaignsPage.jsx'));
+export const StoreChangeLogPage = lazy(() => import('../pages/admin/StoreChangeLogPage.jsx'));
 export const AdsAndMarketingPage = lazy(() => import('../pages/admin/AdsAndMarketingPage.jsx'));
 export const MarketingCampaignsPage = lazy(() => import('../pages/admin/MarketingCampaignsPage.jsx'));
 export const MarketingPromotionsPage = lazy(() => import('../pages/admin/MarketingPromotionsPage.jsx'));

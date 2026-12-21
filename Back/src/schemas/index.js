@@ -389,3 +389,32 @@ export const createUserCategoryTargetSchema = z.object({
     error: 'Daily desired quantity must be a number greater than or equal to 0',
   }).min(0, 'Daily desired quantity must be a number greater than or equal to 0'),
 });
+
+// ── Store changes ────────────────────────────────────────────────────────────
+
+const calendarDateSchema = z.iso.date('Enter a valid date');
+
+export const storeChangeSchema = z.object({
+  startDate: calendarDateSchema,
+  endDate: calendarDateSchema,
+  sellerId: objectIdSchema,
+  changeType: z.string().trim().min(1, 'Choose a change'),
+  remarks: z.string().trim().max(2000, 'Keep remarks under 2000 characters').default(''),
+}).refine((v) => v.endDate >= v.startDate, {
+  path: ['endDate'],
+  message: 'End date must be on or after the start date',
+});
+
+export const storeChangeOptionSchema = z.object({
+  name: z.string().trim().min(1, 'Enter a name').max(60, 'Keep the name under 60 characters'),
+});
+
+export const storeChangeQuerySchema = z.object({
+  sellerId: objectIdSchema.optional(),
+  userId: objectIdSchema.optional(),
+  changeType: z.string().trim().optional(),
+  from: calendarDateSchema.optional(),
+  to: calendarDateSchema.optional(),
+  page: z.string().optional(),
+  limit: z.string().optional(),
+});
