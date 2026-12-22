@@ -203,7 +203,7 @@ export function useWinterMotion() {
   return { motion: pref && !reduced, pref, reduced, toggle };
 }
 
-/** Seasonal favicon + "come back" tab title while the tab is in the background. App-wide. */
+/** Seasonal favicon (🎄 / ✨) for the browser tab. App-wide. Page titles are not touched. */
 export function useSeasonalTab() {
   useEffect(() => {
     const season = getSeason(getNow());
@@ -223,32 +223,11 @@ export function useSeasonalTab() {
     link.setAttribute('type', 'image/svg+xml');
     link.setAttribute('href', `data:image/svg+xml,${encodeURIComponent(svg)}`);
 
-    let saved = null;
-    let swapped = null;
-    const restore = () => {
-      if (saved !== null && document.title === swapped) document.title = saved;
-      saved = null;
-      swapped = null;
-    };
-    const onVis = () => {
-      if (document.hidden) {
-        const now = getNow();
-        const s = getSeason(now);
-        if (!s) return;
-        saved = document.title;
-        if (s === 'christmas') swapped = '🎄 Come back soon!';
-        else if (now.getMonth() === 11) swapped = `✨ See you in ${now.getFullYear() + 1}`;
-        else swapped = '✨ Happy New Year! Come back soon';
-        document.title = swapped;
-      } else {
-        restore();
-      }
-    };
-    document.addEventListener('visibilitychange', onVis);
+    // Note: the tab title is deliberately left alone. Swapping it to "Come back soon"
+    // while hidden made every background tab look the same, so people couldn't tell
+    // which tab was which page.
 
     return () => {
-      document.removeEventListener('visibilitychange', onVis);
-      restore();
       if (created) {
         link.remove();
       } else {
