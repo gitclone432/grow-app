@@ -1,5 +1,6 @@
-import { useMemo } from 'react';
+import { lazy, Suspense, useMemo } from 'react';
 import { Link } from 'react-router-dom';
+import { useTheme } from '@mui/material/styles';
 import {
   Avatar,
   Box,
@@ -36,6 +37,22 @@ import {
   BRAND_YELLOW,
   BRAND_YELLOW_DARK,
 } from '../../constants/brandTheme';
+import {
+  getDuskLevel,
+  getSeason,
+  getSeasonGreeting,
+  useSeasonClock,
+  useWinterMotion,
+} from '../../components/seasonal/season';
+
+// Winter theme visuals: one lazy chunk, only fetched while a season is active.
+const loadWinter = () => import('../../components/seasonal/WinterTheme.jsx');
+const HeroWinter = lazy(() => loadWinter().then(m => ({ default: m.HeroWinter })));
+const SnowCap = lazy(() => loadWinter().then(m => ({ default: m.SnowCap })));
+const PageSnow = lazy(() => loadWinter().then(m => ({ default: m.PageSnow })));
+const SantaHat = lazy(() => loadWinter().then(m => ({ default: m.SantaHat })));
+
+const WINTER_HERO_BG = 'linear-gradient(165deg, #06122e 0%, #0a1d48 55%, #0f2a5f 100%)';
 
 const CATEGORY_STYLES = {
   storeListings:   { accent: '#0ea5e9', accentLight: '#e0f2fe', border: '#bae6fd', iconBg: 'linear-gradient(135deg,#0ea5e9,#0284c7)', shadow: 'rgba(14,165,233,0.22)' },
@@ -120,8 +137,18 @@ export default function WelcomePage({ user }) {
   const roleLabel = ROLE_LABELS[user?.role] || user?.role;
   const greeting = getTimeGreeting();
 
+  // Seasonal theme (Christmas Dec 18–26, New Year Dec 27–Jan 3). null → page unchanged.
+  const theme = useTheme();
+  const now = useSeasonClock();
+  const season = getSeason(now);
+  const { motion, pref: motionPref, reduced: motionReduced, toggle: toggleMotion } = useWinterMotion();
+  const pageBg = theme.palette.background.default;
+
   return (
-    <Box sx={{ maxWidth: 1400, mx: 'auto' }}>
+    <Box sx={{ maxWidth: 1400, mx: 'auto', ...(season && { position: 'relative', isolation: 'isolate' }) }}>
+      {season && motion && (
+        <Suspense fallback={null}><PageSnow /></Suspense>
+      )}
 
       {/* ─── HERO ────────────────────────────────────────────────────────── */}
       <Paper
@@ -133,16 +160,35 @@ export default function WelcomePage({ user }) {
           border: '1px solid rgba(245,200,66,0.18)',
           position: 'relative',
           overflow: 'hidden',
+          ...(season && {
+            background: WINTER_HERO_BG,
+            border: '1px solid rgba(170,200,255,0.16)',
+            borderBottomColor: 'transparent',
+            isolation: 'isolate',
+          }),
         }}
       >
-        {/* decorative glows */}
-        <Box sx={{ position: 'absolute', inset: 0, pointerEvents: 'none', overflow: 'hidden' }}>
-          <Box sx={{ position: 'absolute', top: -80, right: -80, width: 300, height: 300, borderRadius: '50%', background: `radial-gradient(circle, ${BRAND_YELLOW}22 0%, transparent 70%)` }} />
-          <Box sx={{ position: 'absolute', bottom: -60, left: '30%', width: 220, height: 220, borderRadius: '50%', background: 'radial-gradient(circle, rgba(99,102,241,0.18) 0%, transparent 70%)' }} />
-          <Box sx={{ position: 'absolute', top: '20%', left: -40, width: 180, height: 180, borderRadius: '50%', background: `radial-gradient(circle, ${BRAND_YELLOW}11 0%, transparent 70%)` }} />
-        </Box>
+        {season ? (
+          <Suspense fallback={null}>
+            <HeroWinter season={season} motion={motion} duskLevel={getDuskLevel(now)} pageBg={pageBg} />
+          </Suspense>
+        ) : (
+          /* decorative glows */
+          <Box sx={{ position: 'absolute', inset: 0, pointerEvents: 'none', overflow: 'hidden' }}>
+            <Box sx={{ position: 'absolute', top: -80, right: -80, width: 300, height: 300, borderRadius: '50%', background: `radial-gradient(circle, ${BRAND_YELLOW}22 0%, transparent 70%)` }} />
+            <Box sx={{ position: 'absolute', bottom: -60, left: '30%', width: 220, height: 220, borderRadius: '50%', background: 'radial-gradient(circle, rgba(99,102,241,0.18) 0%, transparent 70%)' }} />
+            <Box sx={{ position: 'absolute', top: '20%', left: -40, width: 180, height: 180, borderRadius: '50%', background: `radial-gradient(circle, ${BRAND_YELLOW}11 0%, transparent 70%)` }} />
+          </Box>
+        )}
 
-        <Box sx={{ position: 'relative', p: { xs: 3, md: 4.5 } }}>
+        <Box
+          sx={{
+            position: 'relative',
+            p: { xs: 3, md: 4.5 },
+            // room for the fairy lights above and the snowdrift below
+            ...(season && { pt: { xs: 8, md: 8.5 }, pb: { xs: 7, md: 7.5 } }),
+          }}
+        >
           <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 2.5, flexWrap: 'wrap', mb: 3 }}>
             {/* Avatar */}
             <Box sx={{ position: 'relative', flexShrink: 0 }}>
@@ -160,8 +206,11 @@ export default function WelcomePage({ user }) {
               >
                 {initials}
               </Avatar>
+              {season === 'christmas' && (
+                <Suspense fallback={null}><SantaHat /></Suspense>
+              )}
               {/* Online dot */}
-              <Box sx={{ position: 'absolute', bottom: 2, right: 2, width: 14, height: 14, borderRadius: '50%', bgcolor: '#22c55e', border: '2px solid #1a1a2e' }} />
+              <Box sx={{ position: 'absolute', bottom: 2, right: 2, width: 14, height: 14, borderRadius: '50%', bgcolor: '#22c55e', border: `2px solid ${season ? '#0a1d48' : '#1a1a2e'}` }} />
             </Box>
 
             {/* Text */}
@@ -178,19 +227,49 @@ export default function WelcomePage({ user }) {
               >
                 {user?.username}
               </Typography>
-              <Chip
-                label={roleLabel}
-                size="small"
-                sx={{
-                  background: `linear-gradient(135deg, ${BRAND_YELLOW}28, ${BRAND_YELLOW}14)`,
-                  color: BRAND_YELLOW,
-                  border: `1px solid ${BRAND_YELLOW}44`,
-                  fontWeight: 700,
-                  fontSize: '0.72rem',
-                  letterSpacing: '0.04em',
-                  height: 24,
-                }}
-              />
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+                <Chip
+                  label={roleLabel}
+                  size="small"
+                  sx={{
+                    background: `linear-gradient(135deg, ${BRAND_YELLOW}28, ${BRAND_YELLOW}14)`,
+                    color: BRAND_YELLOW,
+                    border: `1px solid ${BRAND_YELLOW}44`,
+                    fontWeight: 700,
+                    fontSize: '0.72rem',
+                    letterSpacing: '0.04em',
+                    height: 24,
+                  }}
+                />
+                {season && (
+                  <Tooltip
+                    title={
+                      motionReduced
+                        ? 'Animations are off because of your system’s reduced-motion setting'
+                        : motionPref ? 'Turn off snow and animations' : 'Turn snow and animations back on'
+                    }
+                  >
+                    <span>
+                      <Chip
+                        size="small"
+                        label={`❄ Let it snow: ${motion ? 'on' : 'off'}`}
+                        onClick={toggleMotion}
+                        disabled={motionReduced}
+                        sx={{
+                          height: 24,
+                          fontSize: '0.7rem',
+                          fontWeight: 700,
+                          color: '#dbe9ff',
+                          bgcolor: 'rgba(255,255,255,0.08)',
+                          border: '1px solid rgba(219,233,255,0.25)',
+                          '&:hover': { bgcolor: 'rgba(255,255,255,0.15)' },
+                        }}
+                      />
+                    </span>
+                  </Tooltip>
+                )}
+              </Box>
+              {season && <SeasonGreeting />}
             </Box>
           </Box>
 
@@ -298,6 +377,7 @@ export default function WelcomePage({ user }) {
                   <Card
                     elevation={0}
                     sx={{
+                      position: 'relative',
                       height: '100%',
                       borderRadius: 3,
                       border: `1px solid ${c.border}`,
@@ -310,6 +390,9 @@ export default function WelcomePage({ user }) {
                       },
                     }}
                   >
+                    {season && (
+                      <Suspense fallback={null}><SnowCap seed={catId} motion={motion} /></Suspense>
+                    )}
                     {/* Coloured header strip */}
                     <Box
                       sx={{
@@ -395,6 +478,27 @@ export default function WelcomePage({ user }) {
         </>
       )}
     </Box>
+  );
+}
+
+// Has its own clock so the per-second New Year countdown only re-renders this line.
+function SeasonGreeting() {
+  const now = useSeasonClock(true);
+  const season = getSeason(now);
+  const text = season ? getSeasonGreeting(season, now) : null;
+  if (!text) return null;
+  return (
+    <Typography
+      sx={{
+        mt: 1.1,
+        color: 'rgba(240,246,255,0.92)',
+        fontWeight: 600,
+        fontSize: { xs: '0.88rem', md: '0.95rem' },
+        fontVariantNumeric: 'tabular-nums',
+      }}
+    >
+      {text}
+    </Typography>
   );
 }
 
