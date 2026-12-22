@@ -481,7 +481,7 @@ export default function AdminLayout({ user, onLogout }) {
   const navigate = useNavigate();
   const location = useLocation();
 
-  // Christmas / New Year: seasonal favicon + "come back soon" tab title (no-op outside the season).
+  // Christmas / New Year: seasonal favicon (no-op outside the season).
   useSeasonalTab();
 
   // Warm seller list early so page mounts don't wait on the first /sellers/all.
