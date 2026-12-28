@@ -25,6 +25,8 @@ import { fetchSellersAll } from '../lib/sellersAllCache.js';
 import DiscountAlertsBell from '../components/DiscountAlertsBell.jsx';
 import TeamChatButton from '../components/TeamChatButton.jsx';
 import { connectSocket, disconnectSocket } from '../lib/socket.js';
+import { useSeasonalTab } from '../components/seasonal/season.js';
+import SeasonalBarLights from '../components/seasonal/SeasonalBarLights.jsx';
 import MenuIcon from '@mui/icons-material/Menu';
 import Inventory2Icon from '@mui/icons-material/Inventory2';
 import AddCircleIcon from '@mui/icons-material/AddCircle';
@@ -147,6 +149,7 @@ import {
   FinancesTransactionsPage,
   FinancesPayoutGroupsPage,
   AdCampaignsPage,
+  StoreChangeLogPage,
   AdsAndMarketingPage,
   MarketingCampaignsPage,
   MarketingPromotionsPage,
@@ -420,6 +423,7 @@ const COMPONENT_MAP = {
   'ActiveListingTiers': ActiveListingTiersPage,
   'Discounts': DiscountsPage,
   'AdCampaigns': AdCampaignsPage,
+  'StoreChangeLog': StoreChangeLogPage,
   'AdsAndMarketing': AdsAndMarketingPage,
   'MarketingCampaigns': MarketingCampaignsPage,
   'MarketingPromotions': MarketingPromotionsPage,
@@ -476,6 +480,9 @@ export default function AdminLayout({ user, onLogout }) {
 
   const navigate = useNavigate();
   const location = useLocation();
+
+  // Christmas / New Year: seasonal favicon (no-op outside the season).
+  useSeasonalTab();
 
   // Warm seller list early so page mounts don't wait on the first /sellers/all.
   useEffect(() => {
@@ -956,6 +963,8 @@ export default function AdminLayout({ user, onLogout }) {
             Logout
           </Button>
         </Toolbar>
+        {/* Christmas / New Year: lights hanging under the bar (renders nothing outside the season) */}
+        <SeasonalBarLights />
       </AppBar>
       <Box component="nav" sx={{ width: { sm: sidebarOpen ? drawerWidth : 56 }, flexShrink: { sm: 0 } }}>
         {isMobile ? (

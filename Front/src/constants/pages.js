@@ -163,6 +163,7 @@ export const PAGE_REGISTRY = [
   { id: 'ExpiringListings', name: 'Expiring Listings', path: '/expiring-listings', category: 'ebayParams', defaultRoles: ['superadmin', 'listingadmin'] },
   { id: 'EndListingStats', name: 'End Listing Stats', path: '/end-listing-stats', category: 'ebayParams', defaultRoles: ['superadmin', 'listingadmin'] },
   { id: 'EndListingByDate', name: 'End Listing By Date', path: '/end-listing-by-date', category: 'ebayParams', defaultRoles: ['superadmin', 'listingadmin'] },
+  { id: 'StoreChangeLog', name: 'Store Change Log', path: '/store-change-log', category: 'ebayParams', defaultRoles: ['superadmin', 'listingadmin'] },
   { id: 'AdsAndMarketing', name: 'Ads and Marketing', path: '/ads-and-marketing', category: 'ebayParams', defaultRoles: ['superadmin', 'listingadmin'] },
   { id: 'AdCampaigns', name: 'Ad Campaigns', path: '/ad-campaigns', category: 'ebayParams', defaultRoles: ['superadmin', 'listingadmin'] },
   { id: 'SellerFunds', name: 'Seller Funds', path: '/seller-funds', category: 'ebayParams', defaultRoles: ['superadmin', 'listingadmin'] },

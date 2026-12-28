@@ -9,7 +9,8 @@ import zlib from 'zlib';
 import path from 'path';
 import sharp from 'sharp';
 import FormData from 'form-data';
-import { requireAuth, requirePageAccess, requireRole } from '../middleware/auth.js';
+import { requireAuth, requirePageAccess, requireRole, pageAccessChecks } from '../middleware/auth.js';
+import { summarizeReturnActivity } from '../utils/returnActivity.js';
 import Seller from '../models/Seller.js';
 import BankAccount from '../models/BankAccount.js';
 import PayoneerFeedCache from '../models/PayoneerFeedCache.js';
@@ -10147,25 +10148,42 @@ router.post('/fetch-returns', requireAuth, requirePageAccess('Disputes'), async 
           const returnUrl = 'https://api.ebay.com/post-order/v2/return/search';
           const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
 
-          const returnRes = await axios.get(returnUrl, {
-            headers: {
-              'Authorization': `IAF ${accessToken}`,
-              'Content-Type': 'application/json',
-              'X-EBAY-C-MARKETPLACE-ID': 'EBAY_US'
-            },
-            params: {
-              creation_date_range_from: thirtyDaysAgo,
-              creation_date_range_to: new Date().toISOString(),
-              limit: 200
-            },
-            timeout: 45000,
-          });
+          // On return search `offset` is a 1-based page number (0 and 1 both give page 1),
+          // unlike cancellation search where it skips items. Page until eBay has no more.
+          const PAGE_SIZE = 200;
+          const MAX_PAGES = 25;
+          const rangeTo = new Date().toISOString();
+          const byReturnId = new Map();
+          for (let pageNo = 1; pageNo <= MAX_PAGES; pageNo++) {
+            const returnRes = await axios.get(returnUrl, {
+              headers: {
+                'Authorization': `IAF ${accessToken}`,
+                'Content-Type': 'application/json',
+                'X-EBAY-C-MARKETPLACE-ID': 'EBAY_US'
+              },
+              params: {
+                creation_date_range_from: thirtyDaysAgo,
+                creation_date_range_to: rangeTo,
+                limit: PAGE_SIZE,
+                offset: pageNo
+              },
+              timeout: 45000,
+            });
+            const pageItems = returnRes.data?.members || [];
+            for (const r of pageItems) byReturnId.set(String(r.returnId), r);
+            const totalPages = Number(returnRes.data?.paginationOutput?.totalPages) || 1;
+            if (pageItems.length < PAGE_SIZE || pageNo >= totalPages) break;
+            if (pageNo === MAX_PAGES) {
+              console.warn(`[Fetch Returns] Seller ${sellerName}: stopped at ${MAX_PAGES} pages of ${totalPages}`);
+            }
+          }
 
-          const returns = returnRes.data.members || [];
+          const returns = [...byReturnId.values()];
           console.log(`[Fetch Returns] Seller ${sellerName}: Found ${returns.length} returns`);
 
           let newReturns = 0;
           let updatedReturns = 0;
+          let filledFields = 0;
           const updateDetails = [];
           const getUnix = (d) => (d ? Math.floor(new Date(d).getTime() / 1000) : 0);
           const safeStr = (v) => (v == null ? '' : String(v));
@@ -10176,7 +10194,7 @@ router.post('/fetch-returns', requireAuth, requirePageAccess('Disputes'), async 
           const returnIds = returns.map((r) => String(r.returnId || '')).filter(Boolean);
           const existingDocs = returnIds.length
             ? await Return.find({ returnId: { $in: returnIds } })
-              .select('returnId returnStatus refundAmount responseDate creationDate returnReason reasonType returnCloseReason notes buyerComments sellerAvailableOptions')
+              .select('returnId returnStatus returnState ebayReturnStatus refundAmount responseDate creationDate returnReason reasonType returnCloseReason notes buyerComments sellerAvailableOptions')
               .lean()
             : [];
           const existingById = new Map(existingDocs.map((d) => [String(d.returnId), d]));
@@ -10205,6 +10223,8 @@ router.post('/fetch-returns', requireAuth, requirePageAccess('Disputes'), async 
                 })).filter((o) => o.actionType)
                 : [],
               returnStatus: ebayReturn.state || ebayReturn.status,
+              returnState: ebayReturn.state || null,
+              ebayReturnStatus: ebayReturn.status || null,
               returnType: creationInfo.type,
               itemId: itemInfo.itemId,
               itemTitle: itemInfo.title || itemInfo.itemId,
@@ -10238,7 +10258,11 @@ router.post('/fetch-returns', requireAuth, requirePageAccess('Disputes'), async 
               continue;
             }
 
-            const statusChanged = existing.returnStatus !== returnData.returnStatus;
+            // A field this row was saved without (added later) is filled in, not a change.
+            const changedFrom = (stored, live) => stored != null && stored !== '' && stored !== live;
+            const statusChanged = existing.returnStatus !== returnData.returnStatus
+              || changedFrom(existing.ebayReturnStatus, returnData.ebayReturnStatus)
+              || changedFrom(existing.returnState, returnData.returnState);
             const refundChanged = safeStr(existing.refundAmount?.value) !== safeStr(returnData.refundAmount?.value);
             const responseDateChanged = getUnix(existing.responseDate) !== getUnix(returnData.responseDate);
             const creationDateChanged = getUnix(existing.creationDate) !== getUnix(returnData.creationDate);
@@ -10250,6 +10274,19 @@ router.post('/fetch-returns', requireAuth, requirePageAccess('Disputes'), async 
               || optionsKey(existing.sellerAvailableOptions) !== optionsKey(returnData.sellerAvailableOptions);
 
             if (!statusChanged && !refundChanged && !responseDateChanged && !creationDateChanged && !metaChanged) {
+              // Rows saved before these fields existed get them filled in, without counting as an update.
+              if (
+                (existing.ebayReturnStatus == null && returnData.ebayReturnStatus)
+                || (existing.returnState == null && returnData.returnState)
+              ) {
+                bulkOps.push({
+                  updateOne: {
+                    filter: { returnId: ebayReturn.returnId },
+                    update: { $set: { ebayReturnStatus: returnData.ebayReturnStatus, returnState: returnData.returnState } },
+                  },
+                });
+                filledFields++;
+              }
               continue;
             }
 
@@ -10260,6 +10297,7 @@ router.post('/fetch-returns', requireAuth, requirePageAccess('Disputes'), async 
                   $set: {
                     ...returnData,
                     notes: existing.notes,
+                    ...(existing.returnStatus !== returnData.returnStatus ? { statusChangedAt: new Date() } : {}),
                   },
                 },
               },
@@ -10286,6 +10324,7 @@ router.post('/fetch-returns', requireAuth, requirePageAccess('Disputes'), async 
             sellerName: sellerName,
             newReturns,
             updatedReturns,
+            filledFields,
             updateDetails,
             totalReturns: returns.length
           };
@@ -10315,6 +10354,9 @@ router.post('/fetch-returns', requireAuth, requirePageAccess('Disputes'), async 
       results: successResults,
       errors: errors.length > 0 ? errors : undefined
     });
+
+    // History (who approved / labelled / refunded) refreshes after the response, capped per run.
+    refreshRecentReturnHistory();
 
   } catch (err) {
     console.error('[Fetch Returns] Error:', err);
@@ -10346,8 +10388,36 @@ function sanitizeReturnFiles(files = []) {
     fileName: f.fileName || f.filePurpose || null,
     filePurpose: f.filePurpose || null,
     fileFormat: f.fileFormat || null,
-    fileSize: typeof f.fileData === 'string' ? f.fileData.length : (f.fileSize || 0),
+    fileSize: base64ByteSize(f.fileData) || f.fileSize || 0,
   })).filter((f) => f.fileId);
+}
+
+// Bytes in a base64 string (eBay sends file contents base64-encoded; its length is not the size).
+function base64ByteSize(data) {
+  if (typeof data !== 'string' || !data) return 0;
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0;
+  return Math.floor((data.length * 3) / 4) - padding;
+}
+
+// For the Files tab only, never saved: who uploaded the file and when, and eBay's small
+// preview (resizedFileData). With withData the full file (base64) comes too, for the large
+// view: eBay's secureUrl points at a host that does not resolve outside eBay, so it is unused.
+function describeReturnFiles(files = [], { withData = false } = {}) {
+  const byId = new Map((files || []).map((f) => [String(f.fileId), f]));
+  return sanitizeReturnFiles(files).map((f) => {
+    const raw = byId.get(f.fileId) || {};
+    const preview = typeof raw.resizedFileData === 'string' && raw.resizedFileData.length < 300000
+      ? raw.resizedFileData
+      : null;
+    return {
+      ...f,
+      submitter: raw.submitter || null,
+      fileStatus: raw.fileStatus || null,
+      creationDate: raw.creationDate?.value || raw.creationDate || null,
+      preview,
+      ...(withData && typeof raw.fileData === 'string' ? { data: raw.fileData } : {}),
+    };
+  });
 }
 
 async function ebayReturnGet(accessToken, path, { marketplaceId = 'EBAY_US', params } = {}) {
@@ -10407,6 +10477,10 @@ async function enrichReturnFromEbayApis(doc, accessToken, { includeTracking = tr
   } catch (e) {
     console.warn(`[Return Detail] ${returnId}:`, e.message);
   }
+  // Callers read historyCheck.ok to count a failed lookup; the history refresh skips failed
+  // or empty ones for a while instead of retrying them every round.
+  const historyLength = detailPayload?.detail?.responseHistory?.length || 0;
+  doc.historyCheck = { at: new Date(), ok: Boolean(detailPayload), empty: Boolean(detailPayload) && historyLength === 0 };
 
   const summary = detailPayload?.summary || {};
   const detail = detailPayload?.detail || {};
@@ -10420,8 +10494,11 @@ async function enrichReturnFromEbayApis(doc, accessToken, { includeTracking = tr
   if (summary.sellerLoginName || detail.sellerLoginName) {
     doc.sellerLoginName = summary.sellerLoginName || detail.sellerLoginName;
   }
-  if (summary.status) doc.returnStatus = summary.status || summary.state || doc.returnStatus;
+  // returnStatus holds eBay's `state`, the same value Fetch Returns writes; the detailed
+  // `status` goes to ebayReturnStatus. Preferring `status` here made a row flip between the two.
+  if (summary.state || summary.status) doc.returnStatus = summary.state || summary.status;
   if (summary.state) doc.returnState = summary.state;
+  if (summary.status) doc.ebayReturnStatus = summary.status;
   if (summary.currentType) doc.returnType = summary.currentType;
   if (detail.marketplaceId) doc.marketplaceId = detail.marketplaceId;
 
@@ -10482,8 +10559,11 @@ async function enrichReturnFromEbayApis(doc, accessToken, { includeTracking = tr
       console.warn(`[Return Files] ${returnId}:`, e.message);
     }
   }
-  doc.files = files;
-  doc.filesCount = files.length;
+  // A refresh that skips the files call keeps the files already saved.
+  if (files.length || fetchFilesIfMissing || !Array.isArray(doc.files) || !doc.files.length) {
+    doc.files = files;
+    doc.filesCount = files.length;
+  }
 
   const carrier = doc.carrierUsed;
   const trackingNumber = doc.trackingNumber;
@@ -10541,86 +10621,170 @@ async function enrichReturnFromEbayApis(doc, accessToken, { includeTracking = tr
  * GET /post-order/v2/return/{returnId}/files
  * GET /post-order/v2/return/{returnId}/tracking?carrier_used=&tracking_number=
  */
+// Same creation-date reading as /stored-returns (PT day bounds), so the page's date filter
+// means the same everywhere.
+function returnCreationDateRange(startDate, endDate) {
+  if (!startDate && !endDate) return null;
+  const range = {};
+  if (startDate) range.$gte = getPTDayBoundsUTC(startDate).start;
+  if (endDate) range.$lte = getPTDayBoundsUTC(endDate).end;
+  return range;
+}
+
+// Returns whose saved eBay history is missing, empty or taken at an earlier state. A lookup
+// that failed, or came back with no history, waits HISTORY_RETRY_MS before it is tried again,
+// so batches move on to other returns instead of repeating the same ones.
+const HISTORY_RETRY_MS = 6 * 60 * 60 * 1000;
+function historyRefreshMatch() {
+  return {
+    $and: [
+      {
+        $or: [
+          { rawDetail: { $exists: false } },
+          { rawDetail: null },
+          { 'rawDetail.detail.responseHistory.0': { $exists: false } },
+          { $expr: { $ne: ['$rawDetail.summary.state', '$returnStatus'] } },
+        ],
+      },
+      {
+        $or: [
+          { 'historyCheck.at': { $exists: false } },
+          { 'historyCheck.at': { $lt: new Date(Date.now() - HISTORY_RETRY_MS) } },
+          { 'historyCheck.ok': true, 'historyCheck.empty': { $ne: true } },
+        ],
+      },
+    ],
+  };
+}
+
+// Reloads the full eBay record of the given Return docs (seller populated), a few sellers
+// and a few returns at a time. A lookup counts as failed when eBay did not answer.
+async function refreshReturnDetails(docs) {
+  const bySeller = new Map();
+  for (const doc of docs) {
+    const sid = String(doc.seller?._id || doc.seller || '');
+    if (!sid) continue;
+    if (!bySeller.has(sid)) bySeller.set(sid, []);
+    bySeller.get(sid).push(doc);
+  }
+
+  let updated = 0;
+  let failed = 0;
+  let empty = 0;
+  const errors = [];
+  const markFailed = (sellerDocs) => Return.updateMany(
+    { _id: { $in: sellerDocs.map((d) => d._id) } },
+    { $set: { historyCheck: { at: new Date(), ok: false, empty: false } } }
+  );
+
+  const sellerLimit = pLimit(4);
+  await Promise.all([...bySeller.values()].map((sellerDocs) => sellerLimit(async () => {
+    const seller = sellerDocs[0]?.seller;
+    const sellerName = seller?.user?.username || String(seller?._id || 'unknown');
+    let accessToken;
+    try {
+      if (!seller?.ebayTokens?.refresh_token && !seller?.ebayTokens?.access_token) throw new Error('no eBay token');
+      accessToken = await ensureValidToken(seller);
+    } catch (tokenErr) {
+      failed += sellerDocs.length;
+      errors.push(`${sellerName}: ${tokenErr.message}`);
+      await markFailed(sellerDocs).catch(() => {});
+      return;
+    }
+
+    const docLimit = pLimit(4);
+    await Promise.all(sellerDocs.map((doc) => docLimit(async () => {
+      try {
+        await enrichReturnFromEbayApis(doc, accessToken, { includeTracking: false, fetchFilesIfMissing: false });
+        if (doc.historyCheck?.ok) {
+          updated += 1;
+          if (doc.historyCheck.empty) empty += 1;
+        } else {
+          failed += 1;
+          errors.push(`${sellerName}/${doc.returnId}: eBay did not return the detail`);
+        }
+      } catch (e) {
+        failed += 1;
+        errors.push(`${sellerName}/${doc.returnId}: ${e.message}`);
+        await markFailed([doc]).catch(() => {});
+      }
+    })));
+  })));
+
+  return { updated, failed, empty, errors };
+}
+
+const populateSellerForDetail = { path: 'seller', populate: { path: 'user', select: 'username' } };
+
+// Runs after Fetch Returns (manual or Sync All), outside the request: keeps the history of new,
+// still-open and recently changed returns current (an older return that just closed too), at
+// most HISTORY_REFRESH_PER_RUN per run. Older closed returns that never changed are left to
+// the Who did what dialog's Update history button; their history does not change.
+const HISTORY_REFRESH_PER_RUN = 100;
+let historyRefreshRunning = false;
+async function refreshRecentReturnHistory() {
+  if (historyRefreshRunning) return;
+  historyRefreshRunning = true;
+  try {
+    const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const docs = await Return.find({
+      ...historyRefreshMatch(),
+      $or: [
+        { creationDate: { $gte: since } },
+        { returnStatus: { $ne: 'CLOSED' } },
+        { statusChangedAt: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) } },
+      ],
+    })
+      .sort({ creationDate: -1 })
+      .limit(HISTORY_REFRESH_PER_RUN)
+      .populate(populateSellerForDetail);
+    if (!docs.length) return;
+    const result = await refreshReturnDetails(docs);
+    console.log(`[Fetch Returns] history refresh: ${result.updated} updated, ${result.failed} failed of ${docs.length}`);
+  } catch (err) {
+    console.error('[Fetch Returns] history refresh error:', err.message);
+  } finally {
+    historyRefreshRunning = false;
+  }
+}
+
 router.post('/enrich-return-details', requireAuth, requirePageAccess('Disputes'), async (req, res) => {
   try {
     const sellerIdFilter = String(req.body?.sellerId || req.query?.sellerId || '').trim();
     const force = req.body?.force === true || req.query?.force === 'true';
+    // stale: missing, empty or out-of-date history, skipping recent failed/empty lookups.
+    const stale = req.body?.stale === true || req.query?.stale === 'true';
     const limit = Math.min(300, Math.max(1, parseInt(req.body?.limit || req.query?.limit, 10) || 100));
 
-    const match = {};
+    let match = {};
     if (sellerIdFilter) match.seller = sellerIdFilter;
-    if (!force) {
-      match.$or = [
-        { rawDetail: { $exists: false } },
-        { rawDetail: null },
-      ];
+    const creationRange = returnCreationDateRange(
+      req.body?.startDate || req.query?.startDate,
+      req.body?.endDate || req.query?.endDate
+    );
+    if (creationRange) match.creationDate = creationRange;
+    if (stale) {
+      match = { ...match, ...historyRefreshMatch() };
+    } else if (!force) {
+      match.$or = [{ rawDetail: { $exists: false } }, { rawDetail: null }];
     }
 
     const docs = await Return.find(match)
       .sort({ creationDate: -1 })
       .limit(limit)
-      .populate({ path: 'seller', populate: { path: 'user', select: 'username' } });
+      .populate(populateSellerForDetail);
 
     if (docs.length === 0) {
-      return res.json({
-        message: 'No returns need detail enrichment',
-        checked: 0,
-        updated: 0,
-        failed: 0,
-      });
+      return res.json({ message: 'No returns need detail enrichment', checked: 0, updated: 0, failed: 0, empty: 0 });
     }
 
-    const bySeller = new Map();
-    for (const doc of docs) {
-      const sid = String(doc.seller?._id || doc.seller || '');
-      if (!sid) continue;
-      if (!bySeller.has(sid)) bySeller.set(sid, []);
-      bySeller.get(sid).push(doc);
-    }
-
-    let updated = 0;
-    let failed = 0;
-    const errors = [];
-    const sellerLimit = pLimit(4);
-
-    await Promise.all([...bySeller.values()].map((sellerDocs) => sellerLimit(async () => {
-      const seller = sellerDocs[0]?.seller;
-      const sellerName = seller?.user?.username || String(seller?._id || 'unknown');
-      if (!seller?.ebayTokens?.refresh_token && !seller?.ebayTokens?.access_token) {
-        failed += sellerDocs.length;
-        errors.push(`${sellerName}: no eBay token`);
-        return;
-      }
-
-      let accessToken;
-      try {
-        accessToken = await ensureValidToken(seller);
-      } catch (tokenErr) {
-        failed += sellerDocs.length;
-        errors.push(`${sellerName}: token refresh failed (${tokenErr.message})`);
-        return;
-      }
-
-      const docLimit = pLimit(4);
-      await Promise.all(sellerDocs.map((doc) => docLimit(async () => {
-        try {
-          await enrichReturnFromEbayApis(doc, accessToken, {
-            includeTracking: false,
-            fetchFilesIfMissing: false,
-          });
-          updated += 1;
-        } catch (e) {
-          failed += 1;
-          errors.push(`${sellerName}/${doc.returnId}: ${e.message}`);
-        }
-      })));
-    })));
-
+    const { updated, failed, empty, errors } = await refreshReturnDetails(docs);
     res.json({
       message: 'Enriched returns via GET /return/{id} (FULL)',
       checked: docs.length,
       updated,
       failed,
+      empty,
       errors: errors.length ? errors.slice(0, 20) : undefined,
     });
   } catch (err) {
@@ -10664,9 +10828,10 @@ router.get('/returns/:returnId/files', requireAuth, requirePageAccess('Disputes'
       `/post-order/v2/return/${returnId}/files`,
       { marketplaceId: doc.marketplaceId || 'EBAY_US' }
     );
+    const withData = req.query.withData === 'true';
     const files = includeData
       ? (data.files || [])
-      : sanitizeReturnFiles(data.files || []);
+      : describeReturnFiles(data.files || [], { withData });
     res.json({ returnId, files, count: files.length });
   } catch (err) {
     res.status(err.status || 500).json({ error: extractEbayReturnError(err), ebay: err.ebay });
@@ -10712,6 +10877,72 @@ router.get('/returns/:returnId/tracking', requireAuth, requirePageAccess('Disput
     res.json({ returnId, carrier_used: carrier, tracking_number: trackingNumber, data });
   } catch (err) {
     res.status(err.status || 500).json({ error: extractEbayReturnError(err), ebay: err.ebay });
+  }
+});
+
+// The Amazon side of a return's order, as saved on the Order (Fulfillment dashboard fields)
+// plus the Amazon link resolved from the order (affiliate link or Listings Database lookup).
+// Read-only, no eBay or Amazon call. Purchase fields need the Fulfillment page, profit also
+// All Orders Sheet, so this tab shows no more than those pages already show the user.
+router.get('/returns/:returnId/amazon', requireAuth, requirePageAccess('Disputes'), async (req, res) => {
+  try {
+    const access = await pageAccessChecks(req.user, { purchase: 'Fulfillment', profit: 'AllOrdersSheet' });
+    if (!access) return res.status(401).json({ error: 'User not found' });
+    const returnId = String(req.params.returnId || '').trim();
+    if (!access.purchase) return res.json({ returnId, restricted: true, order: null });
+    const ret = await Return.findOne({ returnId }).select('orderId legacyOrderId').lean();
+    if (!ret) return res.status(404).json({ error: 'Return not found' });
+    const orderIds = [ret.orderId, ret.legacyOrderId].filter(Boolean);
+    if (!orderIds.length) return res.json({ returnId, order: null });
+
+    const found = await Order.findOne({ $or: [{ orderId: { $in: orderIds } }, { legacyOrderId: { $in: orderIds } }] })
+      .select([
+        'orderId seller sku lineItems itemNumber affiliateLink',
+        'azOrderId amazonAccount sourcingStatus arrivingDate',
+        'beforeTax estimatedTax beforeTaxUSD estimatedTaxUSD amazonTotal amazonTotalINR amazonExchangeRate',
+        'amazonRefund cardName purchaser profit',
+      ].join(' '))
+      .lean();
+    if (!found) return res.json({ returnId, order: null });
+
+    let order = found;
+    try {
+      [order] = await enrichOrdersWithSupplierLinks([found]);
+    } catch (linkErr) {
+      console.warn('[Return Amazon] supplier link lookup failed:', linkErr.message);
+    }
+    const link = String(order.supplierLink || '').trim();
+    const asin = (link.match(/\/dp\/([A-Z0-9]{10})/i) || [])[1] || '';
+    const sku = extractOrderSku(order);
+
+    res.json({
+      returnId,
+      order: {
+        orderId: order.orderId,
+        azOrderId: order.azOrderId || '',
+        amazonAccount: order.amazonAccount || '',
+        sourcingStatus: order.sourcingStatus || '',
+        arrivingDate: order.arrivingDate || '',
+        beforeTax: order.beforeTax ?? null,
+        estimatedTax: order.estimatedTax ?? null,
+        beforeTaxUSD: order.beforeTaxUSD ?? null,
+        estimatedTaxUSD: order.estimatedTaxUSD ?? null,
+        amazonTotal: order.amazonTotal ?? null,
+        amazonTotalINR: order.amazonTotalINR ?? null,
+        amazonExchangeRate: order.amazonExchangeRate ?? null,
+        amazonRefund: order.amazonRefund ?? null,
+        cardName: order.cardName || '',
+        purchaser: order.purchaser || '',
+        profit: access.profit ? (order.profit ?? null) : null,
+        linkReview: null,
+        amazonLinks: link
+          ? [{ sku, asin: asin.toUpperCase(), url: link, source: order.affiliateLink ? 'affiliate' : 'listing' }]
+          : [],
+      },
+    });
+  } catch (err) {
+    console.error('[Return Amazon] Error:', err);
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -12297,10 +12528,27 @@ router.get('/stored-cancellations', requireAuth, requirePageAccess('Disputes'), 
 // Get stored returns from database
 
 /** Mongo filter for the stored returns list, shared by the list and its prior-message check. */
-function buildStoredReturnsQuery({ sellerId, status, reason, orderId, startDate, endDate, urgentOnly, responseDueDate }) {
+// The buyer took the return to an eBay case: eBay closes it (state CLOSED) and sets status
+// ESCALATED. Rows saved before ebayReturnStatus existed carry eBay's status only in rawData.
+const ESCALATED_RETURN_MATCH = {
+  $or: [
+    { ebayReturnStatus: 'ESCALATED' },
+    { ebayReturnStatus: null, 'rawData.status': 'ESCALATED' },
+  ],
+};
+
+function buildStoredReturnsQuery({ sellerId, status, reason, orderId, startDate, endDate, urgentOnly, responseDueDate, excludeEscalated }) {
   let query = {};
   if (sellerId) query.seller = sellerId;
-  if (status) query.returnStatus = status;
+  if (status === 'ESCALATED') {
+    query.$and = [ESCALATED_RETURN_MATCH];
+  } else if (status === 'CLOSED' && excludeEscalated === 'true') {
+    // Only the Return API page asks for this; it lists escalated returns under ESCALATED.
+    query.returnStatus = 'CLOSED';
+    query.$nor = [ESCALATED_RETURN_MATCH];
+  } else if (status) {
+    query.returnStatus = status;
+  }
   // Support multiple reasons (comma-separated) with OR logic using $in
   if (reason) {
     const reasons = reason.split(',').map(r => r.trim()).filter(r => r);
@@ -12403,6 +12651,70 @@ router.put('/prior-buyer-messages/manual', requireAuth, requirePageAccess('Dispu
   }
 });
 
+// The listing's item location ("Casper, Wyoming 82601, US"), as eBay sent it on the order
+// at sale time. Uses the returned item's line item when the order has several.
+function returnItemLocation(lineItems, itemId) {
+  const items = Array.isArray(lineItems) ? lineItems : [];
+  const line = items.find((li) => itemId && String(li?.legacyItemId || '') === String(itemId) && li?.itemLocation)
+    || items.find((li) => li?.itemLocation);
+  const loc = line?.itemLocation;
+  if (!loc) return { text: '', countryCode: '' };
+  const place = [loc.location, loc.postalCode].filter(Boolean).join(' ');
+  return {
+    text: [place, loc.countryCode].filter(Boolean).join(', '),
+    countryCode: String(loc.countryCode || '').toUpperCase(),
+  };
+}
+
+// "Who did what" on returns: approved by us or by an eBay rule, label from us or eBay,
+// refund from us or eBay. Takes the page's seller and date filters. Counts only returns
+// whose saved eBay history is current; coverage says how many that is.
+// Every summary covers a bounded window: no dates means the last 90 days, and a wider range is
+// cut to its last 366 days. The range used goes back in the response.
+const ACTIVITY_DEFAULT_DAYS = 90;
+const ACTIVITY_MAX_DAYS = 366;
+function activityRange(startDate, endDate) {
+  const day = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const valid = (v) => v && !Number.isNaN(Date.parse(v));
+  const end = valid(endDate) ? String(endDate) : day(Date.now());
+  const endMs = Date.parse(end);
+  let start = valid(startDate) ? String(startDate) : null;
+  let defaulted = false;
+  let clamped = false;
+  if (!start) {
+    start = day(endMs - (ACTIVITY_DEFAULT_DAYS - 1) * 864e5);
+    defaulted = true;
+  } else if ((endMs - Date.parse(start)) / 864e5 > ACTIVITY_MAX_DAYS - 1) {
+    start = day(endMs - (ACTIVITY_MAX_DAYS - 1) * 864e5);
+    clamped = true;
+  }
+  return { startDate: start, endDate: end, defaulted, clamped };
+}
+
+router.get('/return-activity-summary', requireAuth, requirePageAccess('Disputes'), async (req, res) => {
+  try {
+    const match = {};
+    const sellerId = String(req.query.sellerId || '').trim();
+    if (sellerId) match.seller = sellerId;
+    const range = activityRange(req.query.startDate, req.query.endDate);
+    match.creationDate = returnCreationDateRange(range.startDate, range.endDate);
+
+    const docs = await Return.find(match)
+      .select('returnId orderId legacyOrderId creationDate seller returnStatus ebayReturnStatus rawData.status rawDetail.summary.state rawDetail.detail.responseHistory rawDetail.detail.returnShipmentInfo.payee')
+      .populate({ path: 'seller', select: 'user', populate: { path: 'user', select: 'username' } })
+      .lean();
+    const summary = summarizeReturnActivity(docs.map((d) => ({
+      ...d,
+      seller: d.seller?._id || d.seller,
+      sellerName: d.seller?.user?.username || '',
+    })));
+    res.json({ ...summary, range });
+  } catch (err) {
+    console.error('[Return Activity Summary] Error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.get('/stored-returns', async (req, res) => {
   try {
     const query = buildStoredReturnsQuery(req.query);
@@ -12437,14 +12749,30 @@ router.get('/stored-returns', async (req, res) => {
       .limit(limitNum)
       .lean();
 
-    // Lookup product names and order dates from Orders collection
-    const orderIds = returns.map(r => r.orderId).filter(Boolean);
+    // rawData is left out of list rows, so rows saved before ebayReturnStatus existed get
+    // eBay's status from it here (the page shows ESCALATED from it).
+    const missingStatusIds = returns.filter((r) => r.ebayReturnStatus == null).map((r) => r._id);
+    if (missingStatusIds.length) {
+      const statusRows = await Return.find({ _id: { $in: missingStatusIds } }).select('rawData.status').lean();
+      const statusById = new Map(statusRows.map((s) => [String(s._id), s.rawData?.status || null]));
+      returns.forEach((r) => {
+        if (r.ebayReturnStatus == null) r.ebayReturnStatus = statusById.get(String(r._id)) || null;
+      });
+    }
+
+    // Lookup product names and order dates from Orders collection.
+    // Orders can be stored under either id, as elsewhere in Issues & Resolutions.
+    const orderIds = [...new Set(returns.flatMap((r) => [r.orderId, r.legacyOrderId]).filter(Boolean))];
     const orders = orderIds.length
-      ? await Order.find({ orderId: { $in: orderIds } }, { orderId: 1, productName: 1, creationDate: 1, purchaseMarketplaceId: 1, sku: 1, lineItems: 1, remark: 1, remarkUpdatedBy: 1, remarkUpdatedAt: 1 }).lean()
+      ? await Order.find(
+        { $or: [{ orderId: { $in: orderIds } }, { legacyOrderId: { $in: orderIds } }] },
+        { orderId: 1, legacyOrderId: 1, productName: 1, creationDate: 1, purchaseMarketplaceId: 1, sku: 1, lineItems: 1, remark: 1, remarkUpdatedBy: 1, remarkUpdatedAt: 1 }
+      ).lean()
       : [];
     const orderMap = {};
     orders.forEach(o => {
-      orderMap[o.orderId] = {
+      const entry = {
+        lineItems: o.lineItems || [],
         productName: o.productName,
         dateSold: o.creationDate,
         purchaseMarketplaceId: o.purchaseMarketplaceId,
@@ -12453,23 +12781,31 @@ router.get('/stored-returns', async (req, res) => {
         remarkUpdatedBy: o.remarkUpdatedBy || null,
         remarkUpdatedAt: o.remarkUpdatedAt || null,
       };
+      if (o.orderId) orderMap[o.orderId] = entry;
+      if (o.legacyOrderId && !orderMap[o.legacyOrderId]) orderMap[o.legacyOrderId] = entry;
     });
 
     // Attach productName and dateSold to each return
-    const returnsWithOrderData = returns.map(r => ({
-      ...r,
-      productName: orderMap[r.orderId]?.productName || null,
-      remark: orderMap[r.orderId]?.remark || '',
-      remarkUpdatedBy: orderMap[r.orderId]?.remarkUpdatedBy || null,
-      remarkUpdatedAt: orderMap[r.orderId]?.remarkUpdatedAt || null,
-      sku: orderMap[r.orderId]?.sku || '',
-      // Date Sold = Order's creation date (when order was placed)
-      dateSold: orderMap[r.orderId]?.dateSold || r.transactionDate || null,
-      // Purchase Marketplace for timezone formatting
-      purchaseMarketplaceId: orderMap[r.orderId]?.purchaseMarketplaceId || r.marketplaceId || null,
-      // Return creation date for reference
-      returnCreatedDate: r.creationDate || r.createdDate || null,
-    }));
+    const returnsWithOrderData = returns.map((r) => {
+      const od = orderMap[r.orderId] || orderMap[r.legacyOrderId];
+      const itemLocation = returnItemLocation(od?.lineItems, r.itemId);
+      return {
+        ...r,
+        productName: od?.productName || null,
+        remark: od?.remark || '',
+        remarkUpdatedBy: od?.remarkUpdatedBy || null,
+        remarkUpdatedAt: od?.remarkUpdatedAt || null,
+        sku: od?.sku || '',
+        // Date Sold = Order's creation date (when order was placed)
+        dateSold: od?.dateSold || r.transactionDate || null,
+        // Purchase Marketplace for timezone formatting
+        purchaseMarketplaceId: od?.purchaseMarketplaceId || r.marketplaceId || null,
+        // Return creation date for reference
+        returnCreatedDate: r.creationDate || r.createdDate || null,
+        itemLocation: itemLocation.text,
+        itemLocationCountry: itemLocation.countryCode,
+      };
+    });
 
     const returnsWithBuyerReplyState = await enrichRowsWithBuyerReplyState(returnsWithOrderData);
 
