@@ -29,6 +29,7 @@ import Inventory2Icon from '@mui/icons-material/Inventory2';
 import StorefrontIcon from '@mui/icons-material/Storefront';
 import ShoppingCartIcon from '@mui/icons-material/ShoppingCart';
 import SettingsIcon from '@mui/icons-material/Settings';
+import CalendarMonthIcon from '@mui/icons-material/CalendarMonth';
 import usePageAccess from '../../hooks/usePageAccess';
 import { PAGE_CATEGORIES, PAGE_REGISTRY, SUBMENUS } from '../../constants/pages';
 import {
@@ -103,6 +104,49 @@ const ROLE_LABELS = {
   trainee:             'Trainee',
   seller:              'Seller',
 };
+
+// Company holiday list for the calendar year. Month, day and weekday are all
+// worked out from `date`, so only the date and name need changing each year.
+const HOLIDAY_YEAR = 2027;
+const HOLIDAYS = [
+  { date: '2027-01-01', name: 'New Year' },
+  { date: '2027-01-14', name: 'Makar Sankranti' },
+  { date: '2027-03-06', name: 'Maha Shivratri' },
+  { date: '2027-03-22', name: 'Holi' },
+  { date: '2027-04-15', name: 'Rama Navami' },
+  { date: '2027-06-14', name: 'Raja' },
+  { date: '2027-07-05', name: 'Rath Yatra' },
+  { date: '2027-08-17', name: 'Raksha Bandhan' },
+  { date: '2027-08-25', name: 'Janmashtami' },
+  { date: '2027-09-04', name: 'Ganesh Puja' },
+  { date: '2027-10-07', name: 'Maha Ashtami' },
+  { date: '2027-10-08', name: 'Maha Navami' },
+  { date: '2027-10-29', name: 'Diwali' },
+];
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Local-midnight dates, so "today" and "in N days" follow the viewer's calendar.
+function buildHolidayRows(now = new Date()) {
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  let nextFound = false;
+  return HOLIDAYS.map(h => {
+    const [y, m, d] = h.date.split('-').map(Number);
+    const when = new Date(y, m - 1, d);
+    const daysAway = Math.round((when - today) / DAY_MS);
+    const isNext = !nextFound && daysAway >= 0;
+    if (isNext) nextFound = true;
+    return {
+      ...h,
+      month: when.toLocaleDateString('en-US', { month: 'short' }).toUpperCase(),
+      day: d,
+      weekday: when.toLocaleDateString('en-US', { weekday: 'long' }),
+      daysAway,
+      isPast: daysAway < 0,
+      isNext,
+    };
+  });
+}
 
 const QUICK_LINKS = [
   { label: 'About Me',      path: '/admin/about-me',           icon: PersonIcon,         color: '#8b5cf6' },
@@ -281,6 +325,10 @@ export default function WelcomePage({ user }) {
           </Box>
         </Box>
       </Paper>
+
+      {/* ─── MAIN + HOLIDAYS SIDEBAR ─────────────────────────────────────── */}
+      <Box sx={{ display: 'flex', gap: 3, alignItems: 'flex-start', flexDirection: { xs: 'column', lg: 'row' } }}>
+        <Box sx={{ flex: 1, minWidth: 0, width: '100%' }}>
 
       {/* ─── QUICK LINKS (non-superadmin) ────────────────────────────────── */}
       {!isSuper && (
@@ -477,7 +525,124 @@ export default function WelcomePage({ user }) {
           </Grid>
         </>
       )}
+        </Box>
+
+        {/* ─── HOLIDAYS CARD (right corner) ──────────────────────────────── */}
+        <Box sx={{ width: { xs: '100%', lg: 320 }, flexShrink: 0 }}>
+          <HolidayCard snowy={Boolean(season)} motion={motion} />
+        </Box>
+      </Box>
     </Box>
+  );
+}
+
+function HolidayCard({ snowy, motion }) {
+  const rows = useMemo(() => buildHolidayRows(), []);
+  return (
+    <Card
+      elevation={0}
+      sx={{
+        borderRadius: 3,
+        border: '1px solid #fde68a',
+        overflow: 'hidden',
+        position: { xs: 'relative', lg: 'sticky' },
+        top: { lg: 24 },
+      }}
+    >
+      {snowy && (
+        <Suspense fallback={null}><SnowCap seed="holidays" motion={motion} /></Suspense>
+      )}
+      {/* Header */}
+      <Box
+        sx={{
+          p: 2,
+          background: 'linear-gradient(135deg,#f59e0b,#d97706)',
+          display: 'flex',
+          alignItems: 'center',
+          gap: 1.5,
+        }}
+      >
+        <Box
+          sx={{
+            width: 38,
+            height: 38,
+            borderRadius: 2,
+            bgcolor: 'rgba(255,255,255,0.2)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            flexShrink: 0,
+          }}
+        >
+          <CalendarMonthIcon sx={{ color: '#fff', fontSize: '1.3rem' }} />
+        </Box>
+        <Box>
+          <Typography sx={{ fontWeight: 800, color: '#fff', fontSize: '0.95rem', lineHeight: 1.2 }}>
+            Holidays {HOLIDAY_YEAR}
+          </Typography>
+          <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.85)', fontWeight: 600 }}>
+            {HOLIDAYS.length} holidays
+          </Typography>
+        </Box>
+      </Box>
+
+      {/* List */}
+      <Box sx={{ p: 1.2 }}>
+        {rows.map(h => (
+          <Box
+            key={h.date}
+            sx={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 1.2,
+              px: 1,
+              py: 0.7,
+              borderRadius: 2,
+              opacity: h.isPast ? 0.45 : 1,
+              bgcolor: h.isNext ? '#fffbeb' : 'transparent',
+              boxShadow: h.isNext ? 'inset 3px 0 0 #f59e0b' : 'none',
+              transition: 'background-color 0.15s',
+              '&:hover': { bgcolor: '#fffbeb' },
+            }}
+          >
+            {/* Date badge */}
+            <Box
+              sx={{
+                flexShrink: 0,
+                width: 42,
+                textAlign: 'center',
+                borderRadius: 1.5,
+                border: '1px solid #fde68a',
+                overflow: 'hidden',
+              }}
+            >
+              <Typography sx={{ fontSize: '0.55rem', fontWeight: 800, bgcolor: '#fef3c7', color: '#b45309', py: 0.2, letterSpacing: '0.06em' }}>
+                {h.month}
+              </Typography>
+              <Typography sx={{ fontSize: '0.95rem', fontWeight: 800, color: BRAND_DARK, lineHeight: 1.35 }}>
+                {h.day}
+              </Typography>
+            </Box>
+            {/* Name + weekday */}
+            <Box sx={{ flex: 1, minWidth: 0 }}>
+              <Typography noWrap sx={{ fontWeight: 600, fontSize: '0.82rem', color: '#334155', lineHeight: 1.25 }}>
+                {h.name}
+              </Typography>
+              <Typography sx={{ fontSize: '0.68rem', color: '#94a3b8', fontWeight: 500 }}>
+                {h.weekday}
+              </Typography>
+            </Box>
+            {h.isNext && (
+              <Chip
+                label={h.daysAway === 0 ? 'Today' : h.daysAway === 1 ? 'Tomorrow' : `in ${h.daysAway} days`}
+                size="small"
+                sx={{ height: 20, fontSize: '0.66rem', fontWeight: 700, bgcolor: '#fef3c7', color: '#b45309', border: '1px solid #fde68a', flexShrink: 0 }}
+              />
+            )}
+          </Box>
+        ))}
+      </Box>
+    </Card>
   );
 }
 
