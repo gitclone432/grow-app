@@ -396,6 +396,30 @@ export function requirePageAccess(pageId, defaultRoles) {
   };
 }
 
+/**
+ * Several page checks for one request with a single user lookup, for routes that change
+ * what they return based on access instead of refusing outright. Same decision as
+ * requirePageAccess: { [name]: boolean } for { [name]: pageId | pageId[] }.
+ * Returns null when the user no longer exists.
+ */
+export async function pageAccessChecks(reqUser, checks) {
+  const names = Object.keys(checks || {});
+  if (reqUser?.role === 'superadmin') return Object.fromEntries(names.map((name) => [name, true]));
+  const user = await User.findById(reqUser?.userId).select('pagePermissions useCustomPermissions role').lean();
+  if (!user) return null;
+  const allowed = (pageId) => {
+    const pageIds = Array.isArray(pageId) ? pageId : [pageId];
+    if (user.useCustomPermissions) {
+      return Boolean(user.pagePermissions && pageIds.some((id) => user.pagePermissions.includes(id)));
+    }
+    const fallbackRoles = [...new Set(pageIds.flatMap((id) => PAGE_DEFAULT_ROLES[id] || []))];
+    return fallbackRoles.includes('_all')
+      || fallbackRoles.includes('_all_except_superadmin')
+      || fallbackRoles.includes(user.role);
+  };
+  return Object.fromEntries(names.map((name) => [name, allowed(checks[name])]));
+}
+
 // Button/feature-level gate, finer-grained than requirePageAccess: superadmin
 // always passes, everyone else must be explicitly listed in the FeaturePermission
 // doc for featureId (defaults to nobody until a superadmin configures it).

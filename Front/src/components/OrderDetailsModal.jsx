@@ -28,6 +28,7 @@ import InfoIcon from '@mui/icons-material/Info';
 import SendIcon from '@mui/icons-material/Send';
 import OpenInNewIcon from '@mui/icons-material/OpenInNew';
 import api from '../lib/api';
+import AwaitingReplyWarning, { useAwaitingReply } from './AwaitingReplyWarning';
 import {
   findRemarkTemplateText,
   loadRemarkTemplates,
@@ -411,6 +412,8 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
   const [remarkTemplates, setRemarkTemplates] = useState([]);
   const [pendingRemarkUpdate, setPendingRemarkUpdate] = useState(null);
   const [sendingRemarkMessage, setSendingRemarkMessage] = useState(false);
+  // Unanswered buyer message for the order in the open remark dialog, if any
+  const remarkBuyerWaiting = useAwaitingReply(pendingRemarkUpdate?.order || null);
   // Track which fields have been modified (dirty fields) for batch saving on remark update
   const [dirtyFields, setDirtyFields] = useState(new Set());
 
@@ -634,7 +637,10 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
       buyerUsername: order.buyer?.username,
       itemId: order.itemNumber || order.lineItems?.[0]?.legacyItemId,
       body: messageBody,
-      subject: `Regarding Order #${order.orderId}`
+      subject: `Regarding Order #${order.orderId}`,
+      // Tagged as a remark template, so it isn't taken for a reply to the buyer.
+      sentVia: 'remark',
+      remarkTemplate: remarkValue || ''
     });
     return true;
   };
@@ -859,6 +865,7 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
             <Alert severity="info" icon={<InfoIcon />}>
               You're updating the remark to <strong>"{pendingRemarkUpdate?.remarkValue}"</strong>
             </Alert>
+            <AwaitingReplyWarning waiting={remarkBuyerWaiting} />
             <TextField
               select
               label="Reason (Issue)"
@@ -918,7 +925,7 @@ function EditableFulfillmentFields({ order, onOrderUpdate, editable = false }) {
             disabled={sendingRemarkMessage}
             startIcon={sendingRemarkMessage ? <CircularProgress size={20} /> : <SendIcon />}
           >
-            {sendingRemarkMessage ? 'Sending...' : 'Yes, Send Message'}
+            {sendingRemarkMessage ? 'Sending...' : remarkBuyerWaiting ? 'Send Anyway' : 'Yes, Send Message'}
           </Button>
         </DialogActions>
       </Dialog>

@@ -19,7 +19,16 @@ const MessageSchema = new mongoose.Schema(
 
     read: { type: Boolean, default: false },
     messageType: { type: String, enum: ['ORDER', 'INQUIRY', 'DIRECT'], default: 'ORDER' },
-    
+    // How a message we sent was sent, for telling a reply from a template or
+    // an automatic message (lib/automatedMessages.js): 'chat' typed in a chat,
+    // 'remark' a remark template (remarkTemplate = its remark), 'welcome' /
+    // 'policy' the automatic ones. '' = not known: buyer messages, and copies
+    // the inbox sync brings back from eBay (those are told apart by text).
+    sentVia: { type: String, enum: ['', 'chat', 'remark', 'welcome', 'policy'], default: '' },
+    remarkTemplate: { type: String, default: '' },
+    // The app user who sent it ('' for automatic ones and synced copies).
+    sentBy: { type: String, default: '' },
+
     messageDate: { type: Date, default: Date.now }
   },
   { timestamps: true }

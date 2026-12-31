@@ -62,6 +62,8 @@ import { findRemarkTemplateText, resolveItemTitle, loadRemarkTemplates, remarkOp
 import AttachFileIcon from '@mui/icons-material/AttachFile';
 import InfoIcon from '@mui/icons-material/Info';
 import ResolutionOptionsModal from '../../components/ResolutionOptionsModal';
+import ReturnActivityDialog from '../../components/ReturnActivityDialog';
+import InsightsIcon from '@mui/icons-material/Insights';
 import RemarkUpdatedInfo, { remarkAuditFrom } from '../../components/RemarkUpdatedInfo';
 import EditIcon from '@mui/icons-material/Edit';
 import { yellowFilledButtonSx, yellowOutlinedButtonSx } from '../../theme/tableStyles.js';
@@ -316,6 +318,13 @@ function formatReturnDisplayDate(dateStr) {
   }
 }
 
+// The buyer took the return to an eBay case: eBay closes the return (state CLOSED) and sets
+// status ESCALATED. Older rows have eBay's status only in rawData.
+const isEscalatedReturn = (row) =>
+  String(row?.ebayReturnStatus || row?.rawData?.status || '').toUpperCase() === 'ESCALATED';
+
+const displayReturnStatus = (row) => (isEscalatedReturn(row) ? 'ESCALATED' : (row?.returnStatus || ''));
+
 const RETURN_EXPORT_COLUMNS = {
   returnId: { header: 'returnId', value: (row) => row.returnId || '' },
   orderId: { header: 'orderId', value: (row) => row.orderId || row.legacyOrderId || '' },
@@ -323,8 +332,9 @@ const RETURN_EXPORT_COLUMNS = {
   seller: { header: 'Seller', value: (row) => row.seller?.user?.username || '' },
   buyerLoginName: { header: 'buyerLoginName', value: (row) => row.buyerUsername || '' },
   itemId: { header: 'itemId', value: (row) => row.itemId || '' },
-  status: { header: 'status', value: (row) => row.returnStatus || '' },
-  state: { header: 'state', value: (row) => row.returnState || '' },
+  itemLocation: { header: 'Item location', value: (row) => row.itemLocation || '' },
+  status: { header: 'status', value: (row) => displayReturnStatus(row) },
+  state: { header: 'state', value: (row) => row.returnState || row.returnStatus || '' },
   reason: { header: 'reason', value: (row) => (row.returnReason || '').toString().replace(/_/g, ' ') },
   reasonType: { header: 'reasonType', value: (row) => row.reasonType || '' },
   returnCloseReason: { header: 'returnCloseReason', value: (row) => (row.returnCloseReason || '').toString().replace(/_/g, ' ') },
@@ -376,6 +386,8 @@ function buildReturnCsvData(items, columns) {
     if (limit != null) params.limit = limit;
     if (sellerFilter) params.sellerId = sellerFilter;
     if (statusFilter) params.status = statusFilter;
+    // Escalated returns have their own ESCALATED option here, so CLOSED leaves them out.
+    if (statusFilter === 'CLOSED') params.excludeEscalated = 'true';
     if (orderIdFilter) params.orderId = orderIdFilter;
     if (dueFilter === 'due') params.urgentOnly = 'true';
     if (responseDueDateFilter) params.responseDueDate = responseDueDateFilter;
@@ -499,6 +511,65 @@ function ReturnDetailReadable({ payload }) {
   );
 }
 
+const fmtMoney = (value, prefix = '$') => (
+  value == null || value === '' || Number.isNaN(Number(value)) ? null : `${prefix}${Number(value).toFixed(2)}`
+);
+
+// The Amazon side of the return's order: what we bought on Amazon for it, from the Order.
+function ReturnAmazonReadable({ payload, error }) {
+  if (error) return <Alert severity="warning">{error}</Alert>;
+  if (payload?.restricted) {
+    return <Alert severity="info">Amazon details need access to the All Orders (Fulfilment) page.</Alert>;
+  }
+  const order = payload?.order;
+  if (!order) return <Alert severity="info">No order with Amazon details found for this return.</Alert>;
+  const links = order.amazonLinks || [];
+  const review = order.linkReview?.status;
+  return (
+    <Stack spacing={1.5}>
+      <ReadGrid>
+        <ReadField label="Amazon order ID" value={order.azOrderId} />
+        <ReadField label="Amazon account" value={order.amazonAccount} />
+        <ReadField label="Sourcing status" value={order.sourcingStatus} />
+        <ReadField label="Arriving date" value={order.arrivingDate} />
+        <ReadField label="Before tax" value={fmtMoney(order.beforeTax)} />
+        <ReadField label="Estimated tax" value={fmtMoney(order.estimatedTax)} />
+        <ReadField label="Amazon total (USD)" value={fmtMoney(order.amazonTotal)} />
+        <ReadField
+          label="Amazon total (INR)"
+          value={order.amazonTotalINR != null
+            ? `${fmtMoney(order.amazonTotalINR, '₹')}${order.amazonExchangeRate ? ` (rate ${order.amazonExchangeRate})` : ''}`
+            : null}
+        />
+        <ReadField label="Amazon refund" value={fmtMoney(order.amazonRefund)} />
+        <ReadField label="Profit (INR)" value={fmtMoney(order.profit, '₹')} />
+        <ReadField label="Card" value={order.cardName} />
+        <ReadField label="Purchaser" value={order.purchaser} />
+        <ReadField
+          label="Amazon link review"
+          value={review ? `${review}${order.linkReview?.reviewedBy ? ` · ${order.linkReview.reviewedBy}` : ''}` : null}
+        />
+      </ReadGrid>
+      <Box>
+        <Typography variant="caption" color="text.secondary">Amazon link</Typography>
+        {links.length ? links.map((l) => (
+          <Typography key={l.url} variant="body2" sx={{ fontSize: '0.85rem' }}>
+            <a href={l.url} target="_blank" rel="noopener noreferrer">{l.asin || l.url}</a>
+            {l.sku ? <Box component="span" sx={{ color: 'text.secondary' }}>{`  ·  SKU ${l.sku}`}</Box> : null}
+          </Typography>
+        )) : (
+          <Typography variant="body2" sx={{ fontSize: '0.85rem' }}>No Amazon link found for this SKU.</Typography>
+        )}
+        {order.linkReview?.alternativeLink ? (
+          <Typography variant="body2" sx={{ fontSize: '0.85rem' }}>
+            Corrected link: <a href={order.linkReview.alternativeLink} target="_blank" rel="noopener noreferrer">{order.linkReview.alternativeLink}</a>
+          </Typography>
+        ) : null}
+      </Box>
+    </Stack>
+  );
+}
+
 function ReturnTrackingReadable({ payload }) {
   if (!payload || typeof payload !== 'object' || !Object.keys(payload).length) {
     return (
@@ -537,32 +608,123 @@ function ReturnTrackingReadable({ payload }) {
   );
 }
 
-function ReturnFilesReadable({ files }) {
+const fileSizeText = (bytes) => {
+  const n = Number(bytes) || 0;
+  if (!n) return '—';
+  return n >= 1024 * 1024 ? `${(n / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+};
+
+// eBay sends file contents base64-encoded; JPEG data starts with /9j/, PNG with iVBOR, GIF R0lG.
+const dataUrlFor = (data, fileFormat) => {
+  if (!data) return null;
+  const format = String(fileFormat || '').toUpperCase();
+  let mime = 'image/jpeg';
+  if (format === 'PDF' || data.startsWith('JVBER')) mime = 'application/pdf';
+  else if (data.startsWith('iVBOR')) mime = 'image/png';
+  else if (data.startsWith('R0lG')) mime = 'image/gif';
+  return `data:${mime};base64,${data}`;
+};
+
+// Buyer's return reason and comment, then each file large (full image from eBay, loaded when
+// the tab opens; eBay's own file link only works inside eBay). Click an image to see it full size.
+function ReturnFilesReadable({ files, returnId, reason, reasonType, comment }) {
   const list = Array.isArray(files) ? files : [];
-  if (!list.length) {
-    return <Alert severity="info">No files uploaded for this return.</Alert>;
-  }
+  const [full, setFull] = useState({ loading: false, byId: {}, error: '' });
+  const [zoom, setZoom] = useState(null);
+
+  useEffect(() => {
+    if (!returnId || !list.length) return undefined;
+    let cancelled = false;
+    setFull({ loading: true, byId: {}, error: '' });
+    api.get(`/ebay/returns/${returnId}/files`, { params: { withData: 'true' }, timeout: 60000 })
+      .then(({ data }) => {
+        if (cancelled) return;
+        const byId = {};
+        (data.files || []).forEach((f) => { if (f.data) byId[f.fileId] = dataUrlFor(f.data, f.fileFormat); });
+        setFull({ loading: false, byId, error: '' });
+      })
+      .catch((e) => {
+        if (!cancelled) setFull({ loading: false, byId: {}, error: e.response?.data?.error || 'Could not load the full images' });
+      });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [returnId, list.length]);
+
   return (
-    <Table size="small">
-      <TableHead>
-        <TableRow>
-          <TableCell>File</TableCell>
-          <TableCell>Purpose</TableCell>
-          <TableCell>Format</TableCell>
-          <TableCell>Size</TableCell>
-        </TableRow>
-      </TableHead>
-      <TableBody>
-        {list.map((file, index) => (
-          <TableRow key={file.fileId || index}>
-            <TableCell>{file.fileName || file.fileId || '—'}</TableCell>
-            <TableCell>{humanizeEnum(file.filePurpose)}</TableCell>
-            <TableCell>{file.fileFormat || '—'}</TableCell>
-            <TableCell>{file.fileSize ? String(file.fileSize) : '—'}</TableCell>
-          </TableRow>
-        ))}
-      </TableBody>
-    </Table>
+    <Stack spacing={1.5}>
+      {(reason || comment) && (
+        <Box sx={{ p: 1.5, borderRadius: 1, bgcolor: 'action.hover' }}>
+          {reason ? (
+            <>
+              <Typography variant="caption" color="text.secondary">Return reason</Typography>
+              <Typography variant="body2" sx={{ mb: comment ? 1 : 0 }}>
+                {humanizeEnum(reason)}{reasonType ? ` (${reasonType})` : ''}
+              </Typography>
+            </>
+          ) : null}
+          {comment ? (
+            <>
+              <Typography variant="caption" color="text.secondary">Buyer comment</Typography>
+              <Typography variant="body2" sx={{ whiteSpace: 'pre-wrap' }}>{comment}</Typography>
+            </>
+          ) : null}
+        </Box>
+      )}
+
+      {!list.length && <Alert severity="info">No files uploaded for this return.</Alert>}
+      {full.error && <Alert severity="warning">{full.error}</Alert>}
+
+      {list.map((file, index) => {
+        const fullUrl = full.byId[file.fileId];
+        const isPdf = String(file.fileFormat || '').toUpperCase() === 'PDF';
+        const shown = isPdf ? null : (fullUrl || dataUrlFor(file.preview, 'JPEG'));
+        return (
+          <Box key={file.fileId || index} sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 1, p: 1.5 }}>
+            {shown ? (
+              <Box
+                component="img"
+                src={shown}
+                alt={file.fileName || 'Return file'}
+                onClick={() => fullUrl && setZoom({ src: fullUrl, name: file.fileName })}
+                sx={{
+                  display: 'block',
+                  maxWidth: '100%',
+                  maxHeight: 420,
+                  mx: 'auto',
+                  objectFit: 'contain',
+                  borderRadius: 1,
+                  cursor: fullUrl ? 'zoom-in' : 'default',
+                  filter: fullUrl ? 'none' : 'blur(1px)',
+                }}
+              />
+            ) : null}
+            {!fullUrl && full.loading && !isPdf ? (
+              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', textAlign: 'center', mt: 0.5 }}>
+                Loading full image…
+              </Typography>
+            ) : null}
+            <Stack direction="row" spacing={2} sx={{ mt: 1, flexWrap: 'wrap', rowGap: 0.5, alignItems: 'center' }}>
+              <Typography variant="body2" sx={{ fontWeight: 600 }}>{file.fileName || file.fileId}</Typography>
+              <Typography variant="body2" color="text.secondary">Uploaded by {humanizeEnum(file.submitter) || '—'}</Typography>
+              <Typography variant="body2" color="text.secondary">{formatEbayInstant(file.creationDate) || '—'} PT</Typography>
+              <Typography variant="body2" color="text.secondary">{humanizeEnum(file.filePurpose)}</Typography>
+              <Typography variant="body2" color="text.secondary">{fileSizeText(file.fileSize)}</Typography>
+              {fullUrl ? (
+                <a href={fullUrl} download={file.fileName || `return-${returnId}-file`}>{isPdf ? 'Download PDF' : 'Download'}</a>
+              ) : null}
+            </Stack>
+          </Box>
+        );
+      })}
+
+      <Dialog open={Boolean(zoom)} onClose={() => setZoom(null)} maxWidth="lg">
+        <DialogTitle>{zoom?.name}</DialogTitle>
+        <DialogContent dividers sx={{ p: 1 }}>
+          {zoom ? <Box component="img" src={zoom.src} alt={zoom.name || ''} sx={{ display: 'block', maxWidth: '100%', maxHeight: '80vh', mx: 'auto' }} /> : null}
+        </DialogContent>
+        <DialogActions><Button onClick={() => setZoom(null)}>Close</Button></DialogActions>
+      </Dialog>
+    </Stack>
   );
 }
 
@@ -650,6 +812,7 @@ export default function ReturnPostOrderPage({
     open: false, row: null, amount: '', currency: 'USD', comments: '',
   });
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [activityOpen, setActivityOpen] = useState(false);
   const [exportLoading, setExportLoading] = useState(false);
   const [exportSource, setExportSource] = useState('page');
   const limit = 25;
@@ -661,6 +824,7 @@ export default function ReturnPostOrderPage({
     { id: 'seller', label: 'Seller' },
     { id: 'buyerLoginName', label: 'buyerLoginName' },
     { id: 'itemId', label: 'itemId' },
+    { id: 'itemLocation', label: 'Item location' },
     { id: 'status', label: 'status' },
     { id: 'state', label: 'state' },
     { id: 'reason', label: 'reason' },
@@ -723,6 +887,17 @@ export default function ReturnPostOrderPage({
     []
   );
   const dateFilter = dateFilterProp ?? internalDateFilter;
+
+  // The "Who did what" dialog follows the page's seller and date filters only.
+  const activityFilters = useMemo(
+    () => buildStoredReturnParams({ sellerFilter, dateFilter }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sellerFilter, dateFilter.mode, dateFilter.single, dateFilter.from, dateFilter.to]
+  );
+  const activitySellerLabel = useMemo(() => {
+    const seller = sellers.find((x) => x._id === sellerFilter);
+    return sellerFilter ? (seller?.user?.username || 'One seller') : 'All sellers';
+  }, [sellers, sellerFilter]);
 
   useEffect(() => {
     api.get('/sellers/all')
@@ -878,31 +1053,13 @@ export default function ReturnPostOrderPage({
       setPage(1);
       await loadStored();
 
-      setFetchPhase('details');
-      let checked = 0;
-      let updated = 0;
-      let failed = 0;
-      let enrichError = '';
-      try {
-        const enrichRes = await api.post(
-          '/ebay/enrich-return-details',
-          { limit: 80 },
-          { timeout: 180000 }
-        );
-        checked = enrichRes.data.checked || 0;
-        updated = enrichRes.data.updated || 0;
-        failed = enrichRes.data.failed || 0;
-      } catch (e) {
-        enrichError = e.response?.data?.error || e.message || 'details timed out';
-      }
-
+      // Full eBay detail (history) for new and changed returns is loaded by the server in the
+      // background after the fetch, so the button doesn't wait on one eBay call per return.
       const searchFailed = errCount && !newCount && !updatedCount;
       setSnackbar({
         open: true,
-        severity: searchFailed || enrichError ? 'error' : (errCount || failed) ? 'warning' : 'success',
-        message: enrichError
-          ? `Synced ${newCount} new, ${updatedCount} updated — details failed: ${enrichError}`
-          : `Synced ${newCount} new, ${updatedCount} updated${errCount ? ` (${errCount} seller error(s))` : ''}; details checked ${checked}, updated ${updated}${failed ? `, failed ${failed}` : ''}`,
+        severity: searchFailed ? 'error' : errCount ? 'warning' : 'success',
+        message: `Synced ${newCount} new, ${updatedCount} updated${errCount ? ` (${errCount} seller error(s))` : ''}; return history refreshes in the background.`,
       });
       await loadStored();
       loadPriorMessages();
@@ -930,10 +1087,11 @@ export default function ReturnPostOrderPage({
       error: '',
     });
     try {
-      const [detailRes, filesRes, trackingRes] = await Promise.allSettled([
+      const [detailRes, filesRes, trackingRes, amazonRes] = await Promise.allSettled([
         api.get(`/ebay/returns/${row.returnId}/detail`),
         api.get(`/ebay/returns/${row.returnId}/files`),
         api.get(`/ebay/returns/${row.returnId}/tracking`),
+        api.get(`/ebay/returns/${row.returnId}/amazon`),
       ]);
       const errParts = [];
       if (detailRes.status === 'rejected') {
@@ -952,6 +1110,10 @@ export default function ReturnPostOrderPage({
         detail: detailRes.status === 'fulfilled' ? detailRes.value.data : null,
         files: filesRes.status === 'fulfilled' ? filesRes.value.data : null,
         tracking: trackingRes.status === 'fulfilled' ? trackingRes.value.data : null,
+        amazon: amazonRes.status === 'fulfilled' ? amazonRes.value.data : null,
+        amazonError: amazonRes.status === 'rejected'
+          ? (amazonRes.reason?.response?.data?.error || 'Amazon details failed to load')
+          : '',
         error: errParts.join(' | '),
       });
     } catch (e) {
@@ -1647,6 +1809,7 @@ export default function ReturnPostOrderPage({
               <MenuItem value="ITEM_SHIPPED">ITEM_SHIPPED</MenuItem>
               <MenuItem value="ITEM_DELIVERED">ITEM_DELIVERED</MenuItem>
               <MenuItem value="CLOSED">CLOSED</MenuItem>
+              <MenuItem value="ESCALATED">ESCALATED</MenuItem>
             </Select>
           </FormControl>
 
@@ -1694,6 +1857,15 @@ export default function ReturnPostOrderPage({
         </Stack>
 
         <Stack direction="row" spacing={1} alignItems="center">
+          <Button
+            size="small"
+            variant="outlined"
+            sx={yellowOutlinedButtonSx}
+            startIcon={<InsightsIcon />}
+            onClick={() => setActivityOpen(true)}
+          >
+            Who did what
+          </Button>
           <Button
             size="small"
             variant="outlined"
@@ -1749,6 +1921,7 @@ export default function ReturnPostOrderPage({
                 {visibleColumns.includes('seller') && <TableCell sx={headerSx}>Seller</TableCell>}
                 {visibleColumns.includes('buyerLoginName') && <TableCell sx={headerSx}>buyerLoginName</TableCell>}
                 {visibleColumns.includes('itemId') && <TableCell sx={headerSx}>itemId</TableCell>}
+                {visibleColumns.includes('itemLocation') && <TableCell sx={headerSx}>Item location</TableCell>}
                 {visibleColumns.includes('status') && <TableCell sx={headerSx}>status</TableCell>}
                 {visibleColumns.includes('state') && <TableCell sx={headerSx}>state</TableCell>}
                 {visibleColumns.includes('reason') && <TableCell sx={headerSx}>reason</TableCell>}
@@ -1819,19 +1992,55 @@ export default function ReturnPostOrderPage({
                     )}
                     {visibleColumns.includes('itemId') && (
                       <TableCell>
-                        <Typography variant="body2" sx={{ fontFamily: 'monospace', fontSize: '0.72rem' }}>
-                          {row.itemId || '-'}
+                        {row.itemId ? (
+                          <Typography
+                            component="a"
+                            href={`https://www.ebay.com/itm/${encodeURIComponent(row.itemId)}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            variant="body2"
+                            sx={{ fontFamily: 'monospace', fontSize: '0.72rem', color: 'primary.main', textDecoration: 'underline' }}
+                          >
+                            {row.itemId}
+                          </Typography>
+                        ) : (
+                          <Typography variant="body2" sx={{ fontFamily: 'monospace', fontSize: '0.72rem' }}>-</Typography>
+                        )}
+                      </TableCell>
+                    )}
+                    {visibleColumns.includes('itemLocation') && (
+                      <TableCell>
+                        <Typography
+                          variant="body2"
+                          fontSize="0.75rem"
+                          sx={{
+                            whiteSpace: 'nowrap',
+                            ...(row.itemLocationCountry === 'IN' ? { color: 'error.main', fontWeight: 700 } : {}),
+                          }}
+                        >
+                          {row.itemLocation || '-'}
                         </Typography>
                       </TableCell>
                     )}
                     {visibleColumns.includes('status') && (
                       <TableCell>
-                        <Chip
-                          size="small"
-                          label={row.returnStatus || '-'}
-                          color={getStatusColor(row.returnStatus)}
-                          sx={{ fontSize: '0.65rem' }}
-                        />
+                        {isEscalatedReturn(row) ? (
+                          <Tooltip title="The buyer escalated this return to an eBay case. eBay closed the return, so follow it up as a case.">
+                            <Chip
+                              size="small"
+                              label="ESCALATED"
+                              color="error"
+                              sx={{ fontSize: '0.65rem' }}
+                            />
+                          </Tooltip>
+                        ) : (
+                          <Chip
+                            size="small"
+                            label={row.returnStatus || '-'}
+                            color={getStatusColor(row.returnStatus)}
+                            sx={{ fontSize: '0.65rem' }}
+                          />
+                        )}
                       </TableCell>
                     )}
                     {visibleColumns.includes('state') && (
@@ -1839,7 +2048,7 @@ export default function ReturnPostOrderPage({
                         <Chip
                           size="small"
                           variant="outlined"
-                          label={row.returnState || '-'}
+                          label={row.returnState || row.returnStatus || '-'}
                           sx={{ fontSize: '0.65rem' }}
                         />
                       </TableCell>
@@ -2120,6 +2329,13 @@ export default function ReturnPostOrderPage({
         </Stack>
       )}
 
+      <ReturnActivityDialog
+        open={activityOpen}
+        onClose={() => setActivityOpen(false)}
+        filters={activityFilters}
+        sellerLabel={activitySellerLabel}
+      />
+
       <Dialog open={exportDialogOpen} onClose={() => !exportLoading && setExportDialogOpen(false)} maxWidth="sm" fullWidth>
         <DialogTitle>Export Return API CSV</DialogTitle>
         <DialogContent>
@@ -2339,6 +2555,7 @@ export default function ReturnPostOrderPage({
                 <Tab label="Detail" />
                 <Tab label={`Tracking${hasTrackingData ? '' : ' (empty)'}`} />
                 <Tab label={`Files (${filesCount})`} />
+                <Tab label="Amazon" />
               </Tabs>
 
               <Box sx={{ p: 1.5, flex: 1, minHeight: 0, overflow: 'auto' }}>
@@ -2429,8 +2646,20 @@ export default function ReturnPostOrderPage({
                       ? (filesCount > 0 ? jsonBlock(filesPayload) : (
                         <Alert severity="info">No files uploaded for this return.</Alert>
                       ))
-                      : <ReturnFilesReadable files={filesPayload} />}
+                      : (
+                        <ReturnFilesReadable
+                          files={filesPayload}
+                          returnId={detailDialog.row?.returnId}
+                          reason={detailSummary.creationInfo?.reason || detailDialog.row?.returnReason}
+                          reasonType={detailSummary.creationInfo?.reasonType || detailDialog.row?.reasonType}
+                          comment={detailSummary.creationInfo?.comments?.content || detailDialog.row?.buyerComments}
+                        />
+                      )}
                   </Stack>
+                )}
+
+                {detailTab === 3 && (
+                  <ReturnAmazonReadable payload={detailDialog.amazon} error={detailDialog.amazonError} />
                 )}
               </Box>
             </>

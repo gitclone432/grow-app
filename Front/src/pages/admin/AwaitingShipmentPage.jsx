@@ -58,6 +58,7 @@ import SectionCard from '../../components/SectionCard.jsx';
 import { tableContainerSx, tableHeaderCellSx, tableBodyRowSx, yellowOutlinedButtonSx, yellowFilledButtonSx } from '../../theme/tableStyles.js';
 import RemarkTemplateManagerModal from '../../components/RemarkTemplateManagerModal';
 import RemarkUpdatedInfo, { remarkAuditFrom } from '../../components/RemarkUpdatedInfo';
+import AwaitingReplyWarning, { useAwaitingReply } from '../../components/AwaitingReplyWarning';
 import {
   findRemarkTemplateText,
   loadRemarkTemplates,
@@ -573,6 +574,8 @@ export default function AwaitingShipmentPage() {
   const [editableRemarkMessage, setEditableRemarkMessage] = useState('');
   const [remarkAttachments, setRemarkAttachments] = useState([]);
   const fileInputRefRemark = useRef(null);
+  // Unanswered buyer message for the order in the open remark dialog, if any
+  const remarkBuyerWaiting = useAwaitingReply(remarkConfirmOpen ? pendingRemarkUpdate?.order : null);
   const [remarkTemplates, setRemarkTemplates] = useState([]);
   const [manageRemarkTemplatesOpen, setManageRemarkTemplatesOpen] = useState(false);
 
@@ -1099,7 +1102,10 @@ export default function AwaitingShipmentPage() {
       buyerUsername: order.buyer?.username || order.buyerUsername,
       itemId: order.itemNumber || order.lineItems?.[0]?.legacyItemId,
       body: messageBody,
-      subject: `Regarding Order #${order.orderId}`
+      subject: `Regarding Order #${order.orderId}`,
+      // Tagged as a remark template, so it isn't taken for a reply to the buyer.
+      sentVia: 'remark',
+      remarkTemplate: remarkValue
     });
     return true;
   };
@@ -1117,9 +1123,16 @@ export default function AwaitingShipmentPage() {
         sellerId: order.sellerId || order.seller?._id,
         conversationId: null,
         body: editableRemarkMessage,
-        mediaUrls: mediaUrls.length > 0 ? mediaUrls : []
+        mediaUrls: mediaUrls.length > 0 ? mediaUrls : [],
+        // Tagged as a remark template, so it isn't taken for a reply to the buyer.
+        sentVia: 'remark',
+        remarkTemplate: remarkValue
       });
       const updated = await applyRemarkUpdateOnly(orderId, remarkValue);
+      // As the Fulfillment Dashboard does: the order shows its remark message went out.
+      api.patch(`/ebay/orders/${orderId}/manual-fields`, { remarkMessageSent: true })
+        .then(() => setOrders((prev) => prev.map((o) => (o._id === orderId ? { ...o, remarkMessageSent: true } : o))))
+        .catch((err) => console.warn('Remark message sent, but not marked as sent:', err?.message));
       if (updated) {
         showSnack('success', `✅ Remark updated to "${remarkValue}" and message sent`);
       }
@@ -2228,6 +2241,7 @@ export default function AwaitingShipmentPage() {
               <Alert severity="info" icon={<InfoIcon />}>
                 You are updating the remark to <strong>"{pendingRemarkUpdate?.remarkValue}"</strong>.
               </Alert>
+              <AwaitingReplyWarning waiting={remarkBuyerWaiting} />
               <Typography variant="body2" sx={{ fontWeight: 500 }}>
                 Message Preview (Edit as needed):
               </Typography>
@@ -2281,7 +2295,7 @@ export default function AwaitingShipmentPage() {
               disabled={!editableRemarkMessage.trim() || sendingRemarkMessage}
               variant="contained"
             >
-              {sendingRemarkMessage ? 'Sending...' : 'Send Message & Update Remark'}
+              {sendingRemarkMessage ? 'Sending...' : remarkBuyerWaiting ? 'Send Anyway & Update Remark' : 'Send Message & Update Remark'}
             </Button>
           </DialogActions>
         </Dialog>

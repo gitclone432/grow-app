@@ -18,7 +18,20 @@ const ReturnSchema = new mongoose.Schema(
       actionType: String,
       actionURL: String
     }],
-    returnStatus: String, // e.g., "RETURN_OPEN", "RETURN_CLOSED", "SELLER_CLOSED", etc.
+    returnStatus: String, // eBay's `state`: RETURN_REQUESTED, ITEM_READY_TO_SHIP, CLOSED, ...
+    // eBay's more detailed `status`. Mostly mirrors the state, except ESCALATED:
+    // the return closes (state CLOSED) because the buyer opened an eBay case.
+    ebayReturnStatus: String,
+    // When the sync last saw returnStatus change; the history refresh also covers older
+    // returns that changed recently (e.g. closed after the 30-day search window).
+    statusChangedAt: Date,
+    // Last full-detail lookup (GET /return/{id}): when, whether eBay answered, and whether the
+    // answer had no history. Failed or empty lookups wait before the history refresh retries.
+    historyCheck: {
+      at: Date,
+      ok: Boolean,
+      empty: Boolean,
+    },
     returnType: String, // e.g., "MONEY_BACK"
     worksheetStatus: {
       type: String,

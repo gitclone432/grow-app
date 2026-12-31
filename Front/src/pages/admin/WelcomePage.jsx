@@ -110,7 +110,7 @@ const ROLE_LABELS = {
 const HOLIDAY_YEAR = 2027;
 const HOLIDAYS = [
   { date: '2027-01-01', name: 'New Year' },
-  { date: '2027-01-14', name: 'Makar Sankranti' },
+  { date: '2027-01-15', name: 'Makar Sankranti' },
   { date: '2027-03-06', name: 'Maha Shivratri' },
   { date: '2027-03-22', name: 'Holi' },
   { date: '2027-04-15', name: 'Rama Navami' },
